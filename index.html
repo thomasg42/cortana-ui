@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>C.O.R.T.A.N.A — FGA</title>
-<link rel="stylesheet" href="galaxy.css?v=20260803-outline-v1" />
+<link rel="stylesheet" href="galaxy.css?v=20261223-live-hud-v1" />
 <style>
   :root {
     --arc: #35ff9d;
@@ -615,6 +615,22 @@
     color: var(--gold); opacity: .8; margin-bottom: 5px;
   }
   .routeTag .brainTag { color: var(--muted); letter-spacing: .08em; }
+  /* A reply still arriving: live caret on the text, a pulsing work note. */
+  .msg.streaming .streamBody:not(:empty)::after {
+    content: '▍'; margin-left: 1px; color: var(--gold);
+    animation: caretBlink 1s steps(2, start) infinite;
+  }
+  .streamStatus {
+    display: block; margin-top: 3px; font-size: 11px; color: var(--muted);
+    letter-spacing: .04em; animation: streamPulse 1.4s ease-in-out infinite;
+  }
+  .streamStatus:empty { display: none; }
+  .streamBody:not(:empty) + .streamStatus { margin-top: 6px; }
+  @keyframes caretBlink { to { visibility: hidden; } }
+  @keyframes streamPulse { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) {
+    .streamStatus, .msg.streaming .streamBody:not(:empty)::after { animation: none; }
+  }
 
   /* ===== Systems panel (capabilities + dos/don'ts) ===== */
   #sysToggle {
@@ -653,6 +669,11 @@
   .sysRow .dot.off { color: var(--red); }
   .sysRow .sname { color: var(--ink); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; flex-shrink: 0; min-width: 92px; }
   .sysRow .sdesc { color: var(--muted); font-size: 10.5px; }
+  .laneChain { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; }
+  .laneChain .lane { padding: 1px 6px; border: 1px solid rgba(255,255,255,.12); border-radius: 2px; color: var(--muted); }
+  .laneChain .lane.up { border-color: rgba(125,255,154,.45); color: var(--ink); }
+  .laneChain .lane:first-child.up { border-color: rgba(255,196,46,.7); color: var(--gold); }
+  .laneChain i { font-style: normal; opacity: .4; }
   .sysList { margin: 0; padding-left: 16px; color: var(--muted); font-size: 10.5px; }
   .sysList li { margin: 4px 0; }
   .sysList li b { color: var(--ink); font-weight: 600; }
@@ -704,7 +725,7 @@
     #send { padding: 0 12px; }
   }
 </style>
-<link rel="stylesheet" href="core-visual.css?v=20260730-no-core-nodes" />
+<link rel="stylesheet" href="core-visual.css?v=20261223-live-core-v1" />
 </head>
 <body>
 <div id="missionBackdrop" aria-hidden="true"></div>
@@ -833,6 +854,7 @@
     <span class="finish">Own the outcome.</span>
   </strong>
   <span class="doctrineFooter">Intelligence // Judgment // Initiative</span>
+  <span id="coreSync" data-mode="starting" aria-live="polite"><i aria-hidden="true"></i><span class="csText">Linking vault</span></span>
 </aside>
 <canvas id="orbCanvas"></canvas>
 <div id="hudGrid"></div>
@@ -894,9 +916,10 @@
 </div>
 
 <script src="remote-config.js?v=20260715-corelink"></script>
-<script src="graph-data.js?v=20261016-halo-vault"></script>
-<script src="auth-gate.js?v=20261019-offline-boot"></script>
+<script src="graph-data.js?v=20261223-snapshot"></script>
+<script src="auth-gate.js?v=20261223-ngrok-login"></script>
 <script src="voice-capture.js?v=20260928-mobile-mic"></script>
+<script src="chat-stream.js?v=20261223-stream-v1"></script>
 <script>
 function lsGet(key, legacyKey) {
   const v = localStorage.getItem(key);
@@ -1100,10 +1123,24 @@ function lsGet(key, legacyKey) {
           ['haiku', 'Claude Haiku', 'claude-haiku-4-5', ['claude-haiku-4-5'], false, 'Fast trivial lane'],
           ['fable', 'Claude Fable', 'claude-fable-5', ['claude-fable-5'], true, 'Premium strategy and build lane'],
           ['openai', 'ChatGPT', 'gpt-5.6-terra', ['gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.6'], true, 'Automatic GPT family routing'],
-          ['grok', 'Grok', 'x-ai/grok-4.5', ['x-ai/grok-4.5'], true, 'Social and real-time pulse'],
+          ['grok', 'Grok', 'x-ai/grok-4.7', ['x-ai/grok-4.7'], true, 'Talk lane: casual conversation, social and real-time pulse'],
           ['perplexity', 'Perplexity', 'perplexity/sonar-pro', ['perplexity/sonar', 'perplexity/sonar-pro', 'perplexity/sonar-pro-search', 'perplexity/sonar-deep-research'], true, 'Automatic Sonar family routing'],
-          ['gemini', 'Gemini', 'google/gemini-2.5-flash', ['google/gemini-2.5-flash', '~google/gemini-pro-latest'], true, 'OpenRouter default tool lane'],
+          ['gemini', 'Gemini', 'google/gemini-2.5-flash', ['google/gemini-2.5-flash', '~google/gemini-pro-latest'], true, 'Tool lane: vault, calendar, Gmail, Sheets, Spotify, n8n'],
+          ['free', 'Free models', 'openrouter/free', ['google/gemma-4-31b-it:free', '~z-ai/glm-latest:free', 'openrouter/free'], false, 'Free OpenRouter floor: no private data'],
+          ['local', 'On-device', 'qwen3:8b', ['qwen3:8b'], false, 'Ollama on the Mac: last resort, always answers'],
         ].map(([id, label, model, models, effort, strengths]) => ({ id, label, model, models, effort, strengths, ready: false, tools: false })),
+        routing: {
+          talkLane: 'grok',
+          chains: {
+            // Mirrors planLanes() in model-lanes.js (tests/core-ui-live.test.mjs checks it).
+            talk: ['grok', 'gemini', 'free', 'openai', 'local', 'perplexity'],
+            tools: ['gemini', 'grok', 'free', 'openai', 'local', 'perplexity'],
+            research: ['perplexity', 'grok', 'gemini', 'free', 'openai', 'local'],
+            social: ['grok', 'perplexity', 'gemini', 'free', 'openai', 'local'],
+          },
+          streaming: false,
+          live: [],
+        },
         efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
         spend: { today: 0, month: 0, cap: 3, regulation: false, messagesToday: 0 },
         capabilities: { vault: true, staticDeck: true, webSearch: false, google: false, spotify: false, n8n: false, elevenlabs: false },
@@ -2526,7 +2563,7 @@ for (const key of ['cortana-model', 'jarvis-model', 'cortana-effort', 'jarvis-ef
   localStorage.removeItem(key);
 }
 let switchboard = null; // /api/models payload
-const MODEL_SHORT = { claude: 'Claude', haiku: 'Haiku', fable: 'Fable', openai: 'GPT', grok: 'Grok', perplexity: 'PPLX' };
+const MODEL_SHORT = { claude: 'Claude', haiku: 'Haiku', fable: 'Fable', openai: 'GPT', grok: 'Grok', perplexity: 'PPLX', gemini: 'Gemini', free: 'Free', local: 'Local' };
 
 async function buildSwitchboard() {
   try {
@@ -2544,8 +2581,12 @@ async function buildSwitchboard() {
 function renderReadyLlmStatus() {
   const providers = (switchboard && switchboard.providers) || [];
   const ready = providers.filter((p) => p.ready);
-  // OpenRouter Gemini is the default live brain; prefer it over optional OpenAI API.
-  const pick = ready.find((p) => p.id === 'gemini') || ready.find((p) => p.id === 'openai') || ready[0];
+  // Plain talk answers first on the talk lane (Grok by default); otherwise the
+  // first ready brain in that chain, then the Gemini tool lane.
+  const routing = (switchboard && switchboard.routing) || {};
+  const talkChain = (routing.chains && routing.chains.talk) || [routing.talkLane || 'gemini'];
+  const pick = talkChain.map((id) => ready.find((p) => p.id === id)).find(Boolean) ||
+    ready.find((p) => p.id === 'gemini') || ready.find((p) => p.id === 'openai') || ready[0];
   if (!pick) {
     renderLlmStatus({ vendor: '', model: 'CORE LINK offline', brain: 'FGA Ops Brain // Obsidian ready', tools: false });
     return;
@@ -2578,6 +2619,16 @@ document.getElementById('sysToggle').addEventListener('click', () => {
   if (sysPanel.classList.contains('open')) vault.classList.remove('open');
 });
 
+/* One line on how the vault reaches this screen, from galaxy.js's live sync. */
+function vaultSyncNote() {
+  const v = window.cortanaLiveVault;
+  if (!v) return '';
+  const mode = { push: 'live, pushed the moment Obsidian saves', poll: 'checking every minute', reconnecting: 'reconnecting',
+    starting: 'linking', snapshot: 'public snapshot', offline: 'offline' }[v.mode] || String(v.mode || '');
+  const count = typeof v.noteCount === 'number' ? ' · ' + v.noteCount.toLocaleString() + ' notes' : '';
+  return ' <b style="color:var(--ink)">Sync: ' + mode.replace(/</g, '&lt;') + count + '</b>';
+}
+
 function renderSysPanel() {
   const body = document.getElementById('sysBody');
   if (!switchboard) { body.innerHTML = '<div class="msg system">Server offline</div>'; return; }
@@ -2592,6 +2643,17 @@ function renderSysPanel() {
       (p.error ? '<span class="sysErr">✕ ' + esc(p.error) + '</span>' : '') +
       '</span></div>';
   }
+  const rt = switchboard.routing;
+  if (rt && rt.chains) {
+    const byId = Object.fromEntries(switchboard.providers.map((p) => [p.id, p]));
+    const kindLabel = { talk: 'Talk', tools: 'Vault + tools', research: 'Research', social: 'Social' };
+    html += '<div class="sysH">Brain Lanes — first to answer, then who catches a miss</div>';
+    for (const [kind, chain] of Object.entries(rt.chains)) {
+      const up = (id) => !!(byId[id] && byId[id].ready);
+      const steps = chain.map((id) => '<span class="lane' + (up(id) ? ' up' : '') + '">' + esc(MODEL_SHORT[id] || id) + '</span>').join('<i>›</i>');
+      html += '<div class="sysRow">' + dot(chain.some(up)) + '<span class="sname">' + esc(kindLabel[kind] || kind) + '</span><span class="sdesc laneChain">' + steps + '</span></div>';
+    }
+  }
   const sp = switchboard.spend;
   if (sp) {
     html += '<div class="sysH">API Spend</div>';
@@ -2599,7 +2661,7 @@ function renderSysPanel() {
   }
   html += '<div class="sysH">Live Capabilities</div>';
   const caps = [
-    ['Vault', cap.vault, cap.staticDeck ? 'Read-only deployed FGA-Brain snapshot; local display captures stay in this browser.' : 'Full read/write on FGA-Brain — notes, wiki, logs. Every write auto-backed-up.'],
+    ['Vault', cap.vault, (cap.staticDeck ? 'Read-only deployed FGA-Brain snapshot; local display captures stay in this browser.' : 'Full read/write on FGA-Brain — notes, wiki, logs. Every write auto-backed-up.') + vaultSyncNote()],
     ['Google', cap.google, 'Calendar (read + book), Gmail (read; send only on ask), Sheets.'],
     ['Web', cap.webSearch, 'Live web search in the funded OpenAI core; Perplexity for deep sourced research.'],
     ['Spotify', cap.spotify, 'Full playlist control + now playing.'],
@@ -2640,7 +2702,7 @@ function renderSysPanel() {
     'Ask <b>"what automations do I have?"</b> or <b>"did my workflow run?"</b> — n8n is live.',
   ].map(li => '<li>' + li + '</li>').join('') + '</ul>';
   html += '<div class="sysH">Don\'t</div><ul class="sysList">' + [
-    'Grok / Perplexity <b>never touch your private data</b>. The authenticated OpenAI live-core lane and funded Claude lanes may use approved local tools.',
+    'Grok, Perplexity and the free models <b>never touch your private Messages</b> and get no vault tools. Vault, calendar and Gmail work runs on the Gemini tool lane (OpenAI and Claude as approved backups).',
     'Auto-Fable runs <b>once per day</b> — after that, say "go deep" to re-confirm the premium lane.',
     'Nothing destructive happens silently — emails send and workflows toggle <b>only when you ask</b>, confirmed back.',
     'If Google tools start failing with reauth errors, run <b>gws auth login</b> in Terminal, then retry.',
@@ -2650,7 +2712,17 @@ function renderSysPanel() {
 
 function addMsg(text, who, routing) {
   const div = document.createElement('div');
+  fillMsg(div, text, who, routing);
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+  return div;
+}
+
+/* One message's contents: the route tag (which brain answered) and the text.
+   Shared by addMsg and by a streamed bubble when its reply completes. */
+function fillMsg(div, text, who, routing) {
   div.className = 'msg ' + who;
+  div.textContent = '';
   if (who === 'cortana' && routing && (routing.model || routing.vendor)) {
     const tag = document.createElement('span');
     tag.className = 'routeTag';
@@ -2667,8 +2739,6 @@ function addMsg(text, who, routing) {
   } else {
     div.textContent = text;
   }
-  log.appendChild(div);
-  log.scrollTop = log.scrollHeight;
   return div;
 }
 
@@ -2887,6 +2957,160 @@ async function speak(text) {
   if (token === SPEECH_TOKEN) doneSpeaking();
 }
 
+/* ===== Streamed replies =====
+   The live core streams each reply (chat-stream.js reads it): words land in
+   the bubble as they are written and Cortana starts talking at the first
+   finished sentence instead of after the whole answer. The final "done" line
+   carries the same payload the JSON reply always did, so the transcript ends
+   exactly as before. Older cores and the static snapshot still answer plain
+   JSON and take the same path without the live text. */
+let CHAT_TURN = 0;   // a newer message supersedes an older reply still streaming
+
+function laneRouting(lane) {
+  return {
+    vendor: lane.vendor || lane.label || '',
+    model: lane.model || '',
+    tools: !!lane.tools,
+    brain: lane.tools ? 'FGA Ops Brain // Obsidian live' : 'FGA Ops Brain // LLM direct',
+  };
+}
+
+/* The Cortana bubble for a reply that is still arriving. Text writes are
+   batched to one per frame; the log only follows if Chief is at the bottom. */
+function replyBubble() {
+  const div = document.createElement('div');
+  div.className = 'msg cortana streaming';
+  const tag = document.createElement('span');
+  tag.className = 'routeTag';
+  tag.textContent = '◈ Routing';
+  const body = document.createElement('span');
+  body.className = 'streamBody';
+  const note = document.createElement('span');
+  note.className = 'streamStatus';
+  note.textContent = 'Thinking';
+  div.append(tag, body, note);
+  const follow = () => log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+  const atBottom = follow();
+  log.appendChild(div);
+  if (atBottom) log.scrollTop = log.scrollHeight;
+  let pending = null, frame = 0;
+  const write = () => {
+    frame = 0;
+    if (pending === null) return;
+    const stick = follow();
+    body.textContent = pending;
+    pending = null;
+    if (stick) log.scrollTop = log.scrollHeight;
+  };
+  return {
+    lane(lane) {
+      tag.textContent = '◈ ' + [lane.vendor || lane.label, lane.model].filter(Boolean).join(' // ');
+      if (!body.textContent && pending === null) note.textContent = 'Thinking on ' + (lane.label || lane.vendor || 'the core');
+    },
+    status(text) { note.textContent = text; },
+    text(soFar) {
+      if (soFar) note.textContent = '';
+      pending = soFar;
+      if (!soFar) { write(); return; }
+      if (!frame) frame = requestAnimationFrame(write);
+    },
+    finish(reply, routing) {
+      if (frame) cancelAnimationFrame(frame);
+      const stick = follow();
+      fillMsg(div, reply, 'cortana', routing);
+      if (stick) log.scrollTop = log.scrollHeight;
+    },
+    fail(message, partial) {
+      if (frame) cancelAnimationFrame(frame);
+      if (partial) {
+        div.classList.remove('streaming');
+        note.remove();
+        body.textContent = partial;
+      } else {
+        div.remove();
+      }
+      addMsg('⚠ ' + message, 'system');
+    },
+  };
+}
+
+/* Voice for a reply that is still being written: finished sentences render
+   and play in order while the rest streams in. Same rules as speak(): a newer
+   message or a barge-in bumps SPEECH_TOKEN and it falls silent at once. */
+function createSpeechStream() {
+  if (!ttsEnabled || !window.CortanaStream) return null;
+  const token = ++SPEECH_TOKEN;
+  pauseMic();
+  if (currentAudio) { try { currentAudio.pause(); } catch (_) {} currentAudio = null; }
+  if (window.speechSynthesis) speechSynthesis.cancel();
+  const feeder = new window.CortanaStream.SpeechFeeder({ firstMin: TTS_FIRST_MIN, minChunk: TTS_MIN_CHUNK });
+  const chunks = [], renders = [];
+  let closed = false, browserVoice = false, idle = true, wake = null;
+  const live = () => token === SPEECH_TOKEN;
+  const add = (pieces) => {
+    for (const p of pieces) if (p) chunks.push(p);
+    if (pieces.length && wake) { const w = wake; wake = null; w(); }
+  };
+  const render = (i) => {
+    if (browserVoice || i >= chunks.length || renders[i]) return;
+    renders[i] = renderChunk(chunks[i]);
+    renders[i].catch(() => {});   // the player reports it when it gets there
+  };
+  (async () => {
+    let i = 0;
+    for (;;) {
+      if (!live()) return;
+      if (i >= chunks.length) {
+        if (closed) break;
+        idle = true;
+        add(feeder.flush());   // the writer paused: say what is already finished
+        if (i >= chunks.length && !closed) await new Promise((r) => { wake = r; });
+        continue;
+      }
+      idle = false;
+      if (!browserVoice) {
+        for (let k = i; k <= i + TTS_LOOKAHEAD; k++) render(k);
+        try {
+          const blob = await renders[i];
+          if (!live()) return;
+          await playBlob(blob, token);
+          i++;
+          continue;
+        } catch (err) {
+          if (!live()) return;
+          console.warn('ElevenLabs TTS unavailable, using browser voice:', err.message);
+          browserVoice = true;
+        }
+      }
+      await browserFallback(chunks[i], token);
+      i++;
+    }
+    if (live()) doneSpeaking();
+  })();
+  return {
+    update(soFar) {
+      if (!live()) return;
+      const pieces = feeder.push(soFar);
+      add(pieces.length || !idle ? pieces : feeder.flush());
+    },
+    finish(finalText) {
+      if (!live()) return;
+      add(feeder.finish(finalText));
+      closed = true;
+      if (wake) { const w = wake; wake = null; w(); }
+    },
+    // A brain failed mid-answer: stop its words, keep the floor for the next one.
+    cancel() {
+      if (!live()) return;
+      SPEECH_TOKEN++;
+      if (currentAudio) { try { currentAudio.pause(); } catch (_) {} currentAudio = null; }
+      if (currentPlaybackFinish) { const f = currentPlaybackFinish; currentPlaybackFinish = null; f(); }
+      if (window.speechSynthesis) speechSynthesis.cancel();
+      if (wake) { const w = wake; wake = null; w(); }
+    },
+  };
+}
+
 async function sendMessage(text) {
   text = (text || '').trim();
   if (!text) return;
@@ -2895,6 +3119,8 @@ async function sendMessage(text) {
     return;
   }
   stopSpeaking();  // Chief has the floor — cut off any answer still playing
+  const turn = ++CHAT_TURN;
+  const current = () => turn === CHAT_TURN;
   addMsg(text, 'thomas');
   // "Give me all the YouTube videos" outlines that set in the Galaxy while
   // the answer is still being written — see resolveOutline in galaxy.js.
@@ -2902,30 +3128,66 @@ async function sendMessage(text) {
   input.value = ''; input.style.height = 'auto';
   sendBtn.disabled = true;
   setState('thinking');
+  const stream = window.CortanaStream;
+  let bubble = null, voice = null, speaking = false;
+  const beginSpeaking = (sample) => {
+    if (speaking || !current()) return;
+    speaking = true;
+    setState('speaking');
+    setSpeakingTone(sample);
+    startLipSync(sample);
+  };
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text, contextFiles }),
+      body: JSON.stringify({ message: text, contextFiles, stream: !!stream }),
     });
-    const raw = await res.text();
-    if (!res.ok) throw new Error(raw || res.statusText);
-    const data = JSON.parse(raw);
+    let data;
+    if (stream && stream.isStream(res)) {
+      bubble = replyBubble();
+      data = await stream.readReply(res, {
+        onLane(lane) {
+          bubble.lane(lane);
+          if (current()) renderLlmStatus(laneRouting(lane));
+        },
+        onStatus(note) { bubble.status(note); },
+        onDelta(piece, soFar) {
+          bubble.text(soFar);
+          if (!current()) return;
+          beginSpeaking(soFar);
+          if (!voice) voice = createSpeechStream();
+          if (voice) voice.update(soFar);
+        },
+        onReset() {
+          bubble.text('');
+          if (voice) { voice.cancel(); voice = null; }
+        },
+      });
+    } else {
+      const raw = await res.text();
+      if (!res.ok) throw new Error(raw || res.statusText);
+      data = JSON.parse(raw);
+    }
+    if (bubble) bubble.finish(data.reply, data.routing);
+    else addMsg(data.reply, 'cortana', data.routing);
+    if (!current()) return;   // a newer message owns the voice and the status now
     const spoken = data.speakText || data.reply; // routing/guardrail banners stay text-only, never spoken
-    setState('speaking');
-    setSpeakingTone(spoken);
-    startLipSync(spoken);
+    const said = stream ? stream.speechText(spoken) : spoken;
     renderLlmStatus(data.routing);
-    addMsg(data.reply, 'cortana', data.routing);
     if (window.cortanaTraceSources) window.cortanaTraceSources(data.sources || []);
-    speak(spoken);
-    if (!ttsEnabled) setTimeout(() => { if (currentState === 'speaking') setState(restState()); }, Math.min(6000, 1500 + spoken.length * 15));
+    if (!speaking) beginSpeaking(spoken);
+    else { setSpeakingTone(spoken); startLipSync(spoken); }
+    if (voice) voice.finish(spoken);
+    else speak(said || spoken);
+    if (!ttsEnabled) setTimeout(() => { if (current() && currentState === 'speaking') setState(restState()); }, Math.min(6000, 1500 + spoken.length * 15));
   } catch (err) {
-    addMsg('⚠ ' + err.message, 'system');
-    doneSpeaking();
+    if (voice) { voice.cancel(); voice = null; }
+    if (bubble) bubble.fail(err.message, err.partial);
+    else addMsg('⚠ ' + err.message, 'system');
+    if (current()) doneSpeaking();
   } finally {
-    sendBtn.disabled = false;
-    input.focus();
+    if (current()) { sendBtn.disabled = false; input.focus(); }
   }
 }
 
@@ -3415,13 +3677,106 @@ const rememberedOpsState = lsGet('cortana-ops', 'jarvis-ops');
 opsDock.classList.toggle('open', window.innerWidth > 720 &&
   (rememberedOpsState === 'open' || rememberedOpsState === null));
 
-/* ===== Floating vault files — Obsidian holograms in the background ===== */
+/* ===== Live from Obsidian — the Core view's vault cards and sync line =====
+   galaxy.js publishes the live sync state (window.cortanaLiveVault plus a
+   cortana:vault-sync event) whenever the vault changes or the link changes
+   state. The cards show the most recently saved notes, newest first, and
+   redraw the moment a save lands; the doctrine panel carries one sync line. */
+function agoText(iso) {
+  const t = Date.parse(iso || '');
+  if (!t) return '';
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 45) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
+}
+
+function holoWhen(note) {
+  const ago = agoText(note.modified);
+  const verb = note.change === 'add' ? '+ New' : note.change === 'change' ? '✎ Saved' : 'Updated';
+  return ago ? verb + ' · ' + ago : verb;
+}
+
+let holoSignature = '';
+function renderLiveHolo(state) {
+  const latest = (state && state.latest) || [];
+  if (window.innerWidth <= 720 || !latest.length) return false;
+  const field = document.getElementById('holoField');
+  const sig = latest.map((n) => n.path + '@' + n.modified).join('|');
+  if (sig === holoSignature) { refreshHoloAges(); return true; }
+  const before = holoSignature;
+  holoSignature = sig;
+  field.textContent = '';
+  field.classList.add('live');
+  latest.forEach((note, i) => {
+    const card = document.createElement('div');
+    card.className = 'holoCard';
+    // Only a note that just moved to the top flashes, never the first paint.
+    if (i === 0 && before && !before.startsWith(note.path + '@' + note.modified)) card.classList.add('fresh');
+    card.style.setProperty('--op', Math.max(0.5, 0.86 - i * 0.1).toFixed(2));   // live info reads clearly; older cards recede
+    card.style.setProperty('--dur', (11 + i * 2.3).toFixed(1) + 's');
+    card.title = note.path;
+    const name = document.createElement('div');
+    name.className = 'hname';
+    name.textContent = note.label;
+    const when = document.createElement('div');
+    when.className = 'hwhen';
+    when.dataset.note = JSON.stringify({ modified: note.modified, change: note.change });
+    when.textContent = holoWhen(note);
+    const body = document.createElement('div');
+    body.className = 'hbody';
+    body.textContent = String(note.excerpt || note.path)
+      .replace(/^---[\s\S]*?---\s*/, '')
+      .replace(/[#>*`\[\]|]/g, '')
+      .trim().slice(0, 220);
+    card.append(name, when, body);
+    card.addEventListener('click', () => openFile(note.path));
+    field.appendChild(card);
+  });
+  return true;
+}
+
+function refreshHoloAges() {
+  for (const el of document.querySelectorAll('#holoField .hwhen')) {
+    try { el.textContent = holoWhen(JSON.parse(el.dataset.note || '{}')); } catch (_) {}
+  }
+}
+
+function renderCoreSync(state) {
+  const el = document.getElementById('coreSync');
+  if (!el || !state) return;
+  const mode = state.mode || 'starting';
+  el.dataset.mode = mode;
+  const label = { push: 'Obsidian live', poll: 'Obsidian sync', reconnecting: 'Reconnecting', starting: 'Linking vault',
+    snapshot: 'Public snapshot', offline: 'Vault offline' }[mode] || 'Obsidian';
+  const count = typeof state.noteCount === 'number' ? state.noteCount.toLocaleString() + ' notes' : '';
+  const saved = state.lastChangeAt && mode !== 'snapshot' ? 'saved ' + agoText(state.lastChangeAt) : '';
+  el.querySelector('.csText').textContent = [label, count, saved].filter(Boolean).join(' // ');
+}
+
+window.addEventListener('cortana:vault-sync', (e) => {
+  const state = e.detail || window.cortanaLiveVault;
+  renderCoreSync(state);
+  renderLiveHolo(state);
+  if (sysPanel.classList.contains('open')) renderSysPanel();
+});
+setInterval(() => {
+  const state = window.cortanaLiveVault;
+  if (!state || document.hidden) return;
+  renderCoreSync(state);
+  refreshHoloAges();
+}, 30000);
+
+/* Before the first sync report: a random handful of wiki notes. */
 async function buildHoloField() {
   if (window.innerWidth <= 720) return; // hidden on mobile (CSS backs this up)
+  if (renderLiveHolo(window.cortanaLiveVault)) return;
   const field = document.getElementById('holoField');
   try {
     const res = await fetch('/api/vault/tree');
     const data = await res.json();
+    if (holoSignature) return;   // the live cards arrived first
     const files = [];
     (function flatten(nodes) {
       for (const n of nodes) {
@@ -3548,6 +3903,6 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 if (window.speechSynthesis) speechSynthesis.getVoices(); // warm voice list
 </script>
-<script src="galaxy.js?v=20261016-halo-vault"></script>
+<script src="galaxy.js?v=20261223-halo-live-v1"></script>
 </body>
 </html>

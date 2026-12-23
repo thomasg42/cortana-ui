@@ -123,19 +123,99 @@ body.galaxy-view #galaxyBackdrop {
   box-shadow: 0 0 18px rgba(90, 255, 170, .32);
 }
 
+/* Live HUD, top right: sync state, counts, the note open in Obsidian and a
+   one-line receipt for each change that lands. */
 #galaxyMeta {
   position: fixed;
   z-index: 22;
-  top: 122px;
-  left: 50%;
-  transform: translateX(-50%);
-  color: rgba(214, 255, 230, .52);
-  font: 9px/1.3 "SF Mono", Menlo, monospace;
-  letter-spacing: .18em;
+  top: 100px;
+  right: 16px;
+  max-width: min(360px, 36vw);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  color: rgba(214, 255, 230, .56);
+  font: 9px/1.35 "SF Mono", Menlo, monospace;
+  letter-spacing: .16em;
   text-transform: uppercase;
+  text-align: right;
   pointer-events: none;
   white-space: nowrap;
 }
+.gmRow { display: flex; align-items: center; gap: 9px; }
+.gmLive {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px 3px 7px;
+  border: 1px solid rgba(75, 255, 168, .36);
+  border-radius: 999px;
+  background: rgba(3, 14, 9, .74);
+  backdrop-filter: blur(8px);
+  color: #c4ffe0;
+  letter-spacing: .22em;
+}
+.gmLive i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #4bffa8;
+  box-shadow: 0 0 8px #4bffa8;
+  animation: gmPulse 1.8s ease-in-out infinite;
+}
+#galaxyMeta[data-mode="poll"] .gmLive i { background: #9be8ff; box-shadow: 0 0 8px #9be8ff; }
+#galaxyMeta[data-mode="reconnecting"] .gmLive,
+#galaxyMeta[data-mode="starting"] .gmLive { border-color: rgba(255, 196, 46, .45); color: #ffe6a6; }
+#galaxyMeta[data-mode="reconnecting"] .gmLive i,
+#galaxyMeta[data-mode="starting"] .gmLive i { background: #ffc42e; box-shadow: 0 0 8px #ffc42e; }
+#galaxyMeta[data-mode="snapshot"] .gmLive,
+#galaxyMeta[data-mode="offline"] .gmLive { border-color: rgba(170, 190, 180, .3); color: rgba(220, 235, 228, .72); }
+#galaxyMeta[data-mode="snapshot"] .gmLive i,
+#galaxyMeta[data-mode="offline"] .gmLive i { background: #8a9a92; box-shadow: none; animation: none; }
+.gmWhen { color: rgba(214, 255, 230, .52); }
+.gmCounts { color: rgba(214, 255, 230, .44); }
+.gmFocus {
+  pointer-events: auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 4px 10px;
+  border: 1px solid rgba(164, 139, 255, .42);
+  border-radius: 999px;
+  background: rgba(18, 11, 38, .66);
+  backdrop-filter: blur(8px);
+  color: #e6dfff;
+  font: 10px/1.2 "SF Mono", Menlo, monospace;
+  letter-spacing: .04em;
+  text-transform: none;
+  cursor: pointer;
+}
+.gmFocus b { margin-right: 8px; color: #b9a6ff; font-weight: 600; letter-spacing: .2em; text-transform: uppercase; font-size: 8px; }
+.gmFocus:hover { border-color: rgba(164, 139, 255, .85); color: #fff; }
+.gmToast {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 5px 11px;
+  border: 1px solid rgba(75, 255, 168, .4);
+  border-radius: 5px;
+  background: rgba(4, 20, 12, .86);
+  backdrop-filter: blur(8px);
+  color: #e2fff0;
+  font-size: 10px;
+  letter-spacing: .06em;
+  text-transform: none;
+  box-shadow: 0 0 24px rgba(75, 255, 168, .12);
+  animation: gmToastIn .35s ease-out;
+}
+.gmToast.add { border-color: rgba(255, 196, 46, .58); color: #fff3cc; box-shadow: 0 0 24px rgba(255, 196, 46, .14); }
+.gmToast.remove { border-color: rgba(255, 120, 110, .5); color: #ffdcd7; }
+@keyframes gmPulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+@keyframes gmToastIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+/* An open note card owns the right edge: the HUD drops to its two lines. */
+body:has(#sourceCard.open) #galaxyMeta .gmFocus,
+body:has(#sourceCard.open) #galaxyMeta .gmToast { display: none; }
 
 /* The day remains visible as a quiet mission rail, not a second dashboard. */
 #dayRail {
@@ -143,14 +223,17 @@ body.galaxy-view #galaxyBackdrop {
   z-index: 24;
   top: 102px;
   left: 16px;
-  right: 232px;
+  /* Stops short of the centre column, where the view switch and status sit. */
+  max-width: calc(50vw - 120px);
+  overflow: hidden;
   display: flex;
   gap: 4px;
   pointer-events: none;
 }
 
 .dayBlock {
-  min-width: 70px;
+  flex: 0 1 70px;
+  min-width: 52px;
   padding: 5px 8px 6px;
   border-top: 1px solid rgba(75, 255, 168, .14);
   color: rgba(95, 156, 122, .62);
@@ -206,6 +289,7 @@ body.galaxy-view #galaxyLegend { display: flex; }
   font-weight: 600;
   margin-left: 2px;
 }
+.legendItem b small { font-size: .82em; font-weight: 500; letter-spacing: .04em; opacity: .72; }
 .legendItem i {
   display: inline-block;
   width: 8px;
@@ -512,11 +596,13 @@ body.galaxy-view #chiefPanel {
   filter: drop-shadow(0 0 22px rgba(88, 180, 255, .26)) saturate(.9);
   mix-blend-mode: screen;
 }
+/* High on the right, clear of the ring (whose home frame slides left on wide
+   screens, see updateHomeFrame in galaxy.js). */
 .chiefCopy {
   position: absolute;
-  right: min(22vw, 400px);
-  top: 31%;
-  width: min(250px, 74%);
+  right: clamp(16px, 8vw, 160px);
+  top: 15%;
+  width: min(230px, 70%);
   padding: 13px 15px;
   border-right: 2px solid rgba(255, 196, 46, .64);
   background: linear-gradient(90deg, transparent, rgba(3, 10, 6, .7));
@@ -546,6 +632,12 @@ body.galaxy-view #chiefPanel {
   100% { box-shadow: 0 0 0 rgba(255, 196, 46, 0); }
 }
 
+/* In the Galaxy the conversation owns the bottom-left lane on wide screens,
+   so the CORE LINK device controls move to the bottom-right corner. */
+@media (min-width: 1100px) {
+  body.galaxy-view #authDock { left: auto !important; right: 14px !important; }
+}
+
 @media (max-width: 860px) {
   #dayRail { display: none; }
   #galaxyMeta { top: 96px; }
@@ -572,10 +664,19 @@ body.galaxy-view #chiefPanel {
   }
   #viewSwitch { top: 102px; }
   .viewBtn { min-width: 62px; padding: 6px 10px; }
-  #galaxyMeta { display: none; }
+  /* Phones keep only the live chip and the change receipt, on the status
+     row beside ONLINE. */
+  #galaxyMeta { top: 137px; right: 8px; max-width: calc(50vw - 44px); gap: 4px; }
+  .gmCounts, .gmFocus, .gmWhen { display: none; }
+  .gmLive { padding: 2px 8px 2px 6px; letter-spacing: .16em; }
+  .gmToast { padding: 4px 8px; font-size: 9px; }
+  body.galaxy-view header .sub { display: none; }
+  /* The chat always holds at least the boot greeting, so the topic legend
+     sits under the Master Chief banner instead of behind the conversation. */
   #galaxyLegend {
     left: 10px;
-    bottom: 141px;
+    top: 268px;
+    bottom: auto;
     width: calc(100vw - 20px);
     max-height: 44px;
     overflow: hidden;
@@ -586,11 +687,26 @@ body.galaxy-view #chiefPanel {
      would cost a visible row inside the 44px band. */
   .legendItem { font-size: 6.5px; padding: 2px 7px 2px 4px; }
   .legendItem i { width: 6px; height: 6px; margin-right: 5px; }
-  #galaxyHint { bottom: 134px; width: 100%; text-align: center; }
+  body.galaxy-view #galaxyHint { display: none; }   /* desktop mouse instructions; touch needs none */
+  /* The CORE LINK device controls used to sit on the chat input's left edge:
+     on phones they become two small icons under the toolbar (both views). */
+  #authDock { top: 100px !important; bottom: auto !important; left: 10px !important; right: auto !important; }
+  #authRepromptBtn { font-size: 0 !important; min-width: 32px; }
+  #authRepromptBtn::before { content: '⟳'; font-size: 13px; }
+  /* Same compact toolbar as the Core view (core-visual.css), so switching
+     views never resizes it and the four buttons fit down to 320px. */
+  body.galaxy-view #vaultToggle,
+  body.galaxy-view #sysToggle,
+  body.galaxy-view #coreConnect,
+  body.galaxy-view #opsToggle { min-width: 66px; padding: 7px 7px; font-size: 7px; }
+  body.galaxy-view #vaultToggle { left: 10px; }
+  body.galaxy-view #sysToggle { left: 82px; }
+  body.galaxy-view #coreConnect { left: 154px; }
+  body.galaxy-view #opsToggle { left: auto; right: 10px; }
   #sourceCard { left: 8px; right: 8px; width: auto; max-height: 42vh; }
   #topicDrilldown { left: 8px; right: 8px; width: auto; max-height: 46vh; }
   #chiefPanel {
-    top: 148px;
+    top: 162px;
     bottom: auto;
     right: 10px;
     left: 10px;

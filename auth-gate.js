@@ -164,6 +164,11 @@
 
   async function api(path, opts) {
     const headers = new Headers((opts && opts.headers) || {});
+    // CORE LINK can ride ngrok's free tier, which answers any browser request
+    // that lacks this header with its own HTML warning page and no CORS
+    // headers, so every Touch ID / email-code login failed as "unreachable".
+    // index.html's remoteHeaders() already sends it; the core allows it.
+    headers.set('Ngrok-Skip-Browser-Warning', '1');
     if (sessionToken) headers.set('Authorization', `Bearer ${sessionToken}`);
     const send = () => activeFetch(apiUrl(path), Object.assign({ credentials: 'include' }, opts, { headers }));
     let res;

@@ -9,10 +9,20 @@
   ];
   const STAR_COLOR = new THREE.Color(0xffc42e);
   let graphData = null;
+  // The Halo itself is built once and kept: a vault change rebuilds only the
+  // layer of stars, dust, links and arc names that rides on it, so the ring
+  // never blinks, never loses its spin and never re-bakes its terrain.
   let galaxy = null;
-  let points = null;
-  let linkLines = null;
   let haloWorld = null;
+  let points = null;           // one star per note
+  let dust = null;             // one grain per other file
+  let linkLines = null;        // short wikilinks, drawn along the terrain
+  let focusLinks = null;       // every link of the star under the pointer, through the interior
+  let focusLinkFor = -1;
+  let focusMarker = null;      // the note open in Obsidian right now
+  let dataObjects = [];        // what buildGalaxy put on the spinner, disposed on the next build
+  let lastArcs = null;
+  let linksByNode = new Map();
   let nodePositions = [];
   let nodeColors = null;
   let baseColors = [];
@@ -28,7 +38,8 @@
      distance. Zoom only ever changes the distance, so scrolling out undoes a
      scroll in exactly — and every zoom-out ends with the Halo centered again,
      because past the home distance the drilled-in anchor is released and the
-     ring is the frame once more. */
+     ring is the frame once more. HOME_LOOK moves sideways on wide screens
+     (updateHomeFrame) so the ring sits clear of Master Chief's panel. */
   const HOME_LOOK = new THREE.Vector3(0, .1, 0);
   const HOME_OFFSET = new THREE.Vector3(0, .2, 10.5);
   const HOME_DIR = HOME_OFFSET.clone().normalize();
@@ -64,8 +75,13 @@
   const cssHex = (hex) => `#${hex.toString(16).padStart(6, '0')}`;
   // The Ring's own dimensions: the vault is laid out ON it, so the layout and
   // the geometry must agree.
-  const RING_R = 5.82, RING_BAND = .88;
+  const RING_R = 5.82, RING_BAND = .98;
+  const HULL = .14, WALL_IN = .1, WALL_LIP = .028;
   const clampDist = (d) => Math.max(MIN_DIST, Math.min(MAX_DIST, d));
+  // Shader clock: seconds since load. Date.now() itself is far too large for
+  // a GPU float to tick smoothly.
+  const T0 = Date.now();
+  const now = () => (Date.now() - T0) / 1000;
 
   function applyFraming() {
     if (!focusAnchor) {
@@ -102,6 +118,14 @@
     lastInteraction = Date.now();
   }
 
+  // Wide screens park Master Chief on the right; slide the ring's home frame
+  // left so his motto and the ring never overlap. Phones keep it centred.
+  function updateHomeFrame() {
+    const w = window.innerWidth || 0;
+    HOME_LOOK.x = w >= 1100 ? Math.min(1.15, .55 + (w - 1100) / 900) : 0;
+    if (!focusAnchor && window.cortanaGalaxyActive) applyFraming();
+  }
+
   function buildChrome() {
     galaxyBackdrop = document.createElement('div');
     galaxyBackdrop.id = 'galaxyBackdrop';
@@ -115,8 +139,16 @@
 
     const meta = document.createElement('div');
     meta.id = 'galaxyMeta';
+    meta.setAttribute('role', 'status');
+    meta.setAttribute('aria-live', 'polite');
     meta.textContent = 'Indexing FGA-Brain…';
     document.body.appendChild(meta);
+    meta.addEventListener('click', (e) => {
+      const btn = e.target.closest('.gmFocus');
+      if (!btn || !graphData) return;
+      const node = graphData.nodes.find((n) => n.path === btn.dataset.path);
+      if (node) flyToNode(node);
+    });
 
     const rail = document.createElement('div');
     rail.id = 'dayRail';
@@ -153,10 +185,11 @@
     document.getElementById('galaxyLegend').addEventListener('click', (e) => {
       if (e.target.closest('[data-folders]')) { openFolder(''); return; }
       const item = e.target.closest('[data-group]');
-      if (item) zoomToTopic(item.dataset.group);
+      if (item) zoomToGroup(item.dataset.group);
     });
     renderDayRail();
     setInterval(renderDayRail, 60 * 1000);
+    setInterval(renderHud, 10 * 1000);      // keeps "last save 2m ago" honest
   }
 
   function renderDayRail() {
@@ -172,198 +205,655 @@
     rail.innerHTML = blocks.map((b, i) => `<div class="dayBlock ${i < active ? 'done' : ''} ${i === active ? 'active' : ''}"><span class="dt">${b[1]}</span>${b[2]}</div>`).join('');
   }
 
-  function spriteTexture() {
-    const c = document.createElement('canvas');
-    c.width = c.height = 128;
-    const ctx = c.getContext('2d');
-    const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
-    g.addColorStop(0, 'rgba(255,255,255,1)');
-    g.addColorStop(.12, 'rgba(255,255,255,1)');
-    g.addColorStop(.32, 'rgba(255,255,255,.72)');
-    g.addColorStop(.62, 'rgba(255,255,255,.16)');
-    g.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
-    return new THREE.CanvasTexture(c);
-  }
-
   function starfield() {
-    const count = 1000;
-    const pos = [];
+    const count = 1400;
+    const pos = [], col = [];
+    const tint = [new THREE.Color(0xffd8b0), new THREE.Color(0xdfe8ff), new THREE.Color(0xfff4e6), new THREE.Color(0xbfd4ff)];
     for (let i = 0; i < count; i++) {
       const r = 18 + Math.random() * 28;
       const theta = Math.random() * Math.PI * 2;
       const phi = Math.acos(2 * Math.random() - 1);
       pos.push(r * Math.sin(phi) * Math.cos(theta), r * Math.cos(phi), r * Math.sin(phi) * Math.sin(theta));
+      const c = tint[i % tint.length].clone().multiplyScalar(.45 + Math.random() * .55);
+      col.push(c.r, c.g, c.b);
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    return new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xffc8a0, size: .045, transparent: true, opacity: .48, depthWrite: false }));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    return new THREE.Points(geo, new THREE.PointsMaterial({ size: .05, vertexColors: true, transparent: true, opacity: .62, depthWrite: false }));
   }
 
-  function finishHaloTexture(canvas) {
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.ClampToEdgeWrapping;
-    tex.minFilter = THREE.LinearMipmapLinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.generateMipmaps = true;
-    tex.anisotropy = renderer?.capabilities?.getMaxAnisotropy
-      ? Math.min(16, renderer.capabilities.getMaxAnisotropy())
-      : 1;
-    if (THREE.sRGBEncoding) tex.encoding = THREE.sRGBEncoding;
+  /* ---------------------------------------------------------------------
+     The Halo's surface is generated on the GPU, once, into three textures
+     (land colour + water mask, surface normal + city lights, two cloud
+     decks), sampled on the ring by its real cylinder coordinates so the
+     terrain wraps seamlessly. The ring then shades itself every frame from
+     those maps: sunlight with a moving day/night terminator, shadows thrown
+     by the retaining walls and by the far side of the ring, drifting clouds
+     with their own shadows, a sun glint on open water, city lights on the
+     night side and atmospheric haze toward the horizon and the walls.
+
+     Simplex noise: Ashima Arts / Stefan Gustavson, webgl-noise, MIT licence.
+     --------------------------------------------------------------------- */
+  const SIMPLEX_GLSL = `
+vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
+vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
+float snoise(vec3 v) {
+  const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+  const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+  vec3 i = floor(v + dot(v, C.yyy));
+  vec3 x0 = v - i + dot(i, C.xxx);
+  vec3 g = step(x0.yzx, x0.xyz);
+  vec3 l = 1.0 - g;
+  vec3 i1 = min(g.xyz, l.zxy);
+  vec3 i2 = max(g.xyz, l.zxy);
+  vec3 x1 = x0 - i1 + C.xxx;
+  vec3 x2 = x0 - i2 + C.yyy;
+  vec3 x3 = x0 - D.yyy;
+  i = mod289(i);
+  vec4 p = permute(permute(permute(
+      i.z + vec4(0.0, i1.z, i2.z, 1.0))
+    + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+    + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+  float n_ = 0.142857142857;
+  vec3 ns = n_ * D.wyz - D.xzx;
+  vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+  vec4 x_ = floor(j * ns.z);
+  vec4 y_ = floor(j - 7.0 * x_);
+  vec4 x = x_ * ns.x + ns.yyyy;
+  vec4 y = y_ * ns.x + ns.yyyy;
+  vec4 h = 1.0 - abs(x) - abs(y);
+  vec4 b0 = vec4(x.xy, y.xy);
+  vec4 b1 = vec4(x.zw, y.zw);
+  vec4 s0 = floor(b0) * 2.0 + 1.0;
+  vec4 s1 = floor(b1) * 2.0 + 1.0;
+  vec4 sh = -step(h, vec4(0.0));
+  vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+  vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+  vec3 p0 = vec3(a0.xy, h.x);
+  vec3 p1 = vec3(a0.zw, h.y);
+  vec3 p2 = vec3(a1.xy, h.z);
+  vec3 p3 = vec3(a1.zw, h.w);
+  vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+  p0 *= norm.x; p1 *= norm.y; p2 *= norm.z; p3 *= norm.w;
+  vec4 m = max(0.6 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+  m = m * m;
+  return 42.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
+}
+`;
+
+  const BAKE_VERT = `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+
+  // Pass 0: land colour (sRGB) + water mask. Pass 1: tangent-space normal +
+  // city-light mask. Pass 2: two cloud decks.
+  const BAKE_FRAG = `
+uniform float uPass;
+uniform float uR;
+uniform float uH;
+uniform vec2 uTexel;
+varying vec2 vUv;
+${SIMPLEX_GLSL}
+float fbm6(vec3 p) {
+  float s = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 6; i++) { s += a * snoise(p); p = p * 2.02 + vec3(19.1, 7.3, 3.7); a *= 0.5; }
+  return s;
+}
+float fbm3(vec3 p) {
+  float s = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 3; i++) { s += a * snoise(p); p = p * 2.07 + vec3(5.2, 1.3, 8.9); a *= 0.5; }
+  return s;
+}
+float ridged(vec3 p) {
+  float s = 0.0;
+  float a = 0.55;
+  float w = 1.0;
+  for (int i = 0; i < 5; i++) {
+    float n = 1.0 - abs(snoise(p));
+    n = n * n;
+    s += n * a * w;
+    w = clamp(n * 1.6, 0.0, 1.0);
+    p = p * 2.13 + vec3(3.1, 11.7, 5.3);
+    a *= 0.5;
+  }
+  return s;
+}
+vec3 surf(vec2 uv) {
+  float th = uv.x * 6.28318530718;
+  return vec3(uR * sin(th), (uv.y - 0.5) * uH, uR * cos(th));
+}
+vec3 stretch(vec3 p) { return vec3(p.x, p.y * 1.3, p.z); }
+float landHeight(vec3 p, out float mtn, out float river) {
+  vec3 q = stretch(p);
+  vec3 w = vec3(fbm3(q * 0.9 + 3.7), fbm3(q * 0.9 + 9.1), fbm3(q * 0.9 + 15.3));
+  float macro = fbm3(q * 0.28 + 41.0);
+  float cont = fbm6(q * 1.55 + w * 0.85) + macro * 0.55 + 0.04;
+  float inland = smoothstep(0.0, 0.22, cont);
+  mtn = ridged(q * 3.2 + w * 0.6) * inland;
+  float rv = abs(fbm3(q * 2.4 + w * 1.7 + 27.0));
+  river = (1.0 - smoothstep(0.0, 0.022, rv)) * smoothstep(0.015, 0.09, cont) * (1.0 - smoothstep(0.3, 0.55, mtn));
+  return cont + mtn * 0.5 + fbm3(q * 14.0) * 0.045 - river * 0.06;
+}
+vec3 albedoAt(vec3 p, float h, float mtn, float river, out float water) {
+  vec3 q = stretch(p);
+  float moist = fbm3(q * 1.1 + 21.0) * 0.5 + 0.5 + fbm3(q * 4.3 + 2.0) * 0.12;
+  float cold = fbm3(q * 0.5 - 13.0) * 0.5 + 0.5;
+  float depth = clamp(-h * 2.6, 0.0, 1.0);
+  vec3 deep = vec3(0.006, 0.040, 0.105);
+  vec3 open = vec3(0.012, 0.105, 0.200);
+  vec3 shelf = vec3(0.040, 0.300, 0.330);
+  vec3 sea = mix(open, deep, smoothstep(0.15, 0.8, depth));
+  sea = mix(shelf, sea, smoothstep(0.0, 0.12, depth));
+  vec3 grass = vec3(0.075, 0.150, 0.040);
+  vec3 forest = vec3(0.028, 0.075, 0.026);
+  vec3 steppe = vec3(0.200, 0.170, 0.080);
+  vec3 desert = vec3(0.420, 0.320, 0.170);
+  vec3 sand = vec3(0.560, 0.480, 0.320);
+  vec3 rock = vec3(0.180, 0.165, 0.150);
+  vec3 snow = vec3(0.820, 0.850, 0.880);
+  vec3 land = mix(desert, steppe, smoothstep(0.22, 0.42, moist));
+  land = mix(land, grass, smoothstep(0.42, 0.58, moist));
+  land = mix(land, forest, smoothstep(0.60, 0.80, moist));
+  land = mix(land, rock, smoothstep(0.18, 0.55, mtn));
+  land = mix(land, snow, smoothstep(0.62, 0.82, mtn + cold * 0.22));
+  float beach = 1.0 - smoothstep(0.0, 0.03, h);
+  land = mix(land, sand, beach * 0.75 * (1.0 - smoothstep(0.55, 0.85, moist)));
+  land *= 0.8 + 0.4 * (fbm3(q * 42.0) * 0.5 + 0.5);
+  water = 1.0 - smoothstep(-0.006, 0.006, h);
+  vec3 col = mix(land, sea, water);
+  col = mix(col, shelf * 0.85, river * 0.9);
+  water = max(water, river * 0.85);
+  return col;
+}
+float cityAt(vec3 p, float h, float mtn, float river, float water) {
+  vec3 q = stretch(p);
+  float zone = smoothstep(0.55, 0.85, fbm3(q * 2.1 + 40.0) * 0.5 + 0.5);
+  float coast = 1.0 - smoothstep(0.0, 0.14, h);
+  float c = zone * (1.0 - water) * (1.0 - smoothstep(0.15, 0.45, mtn)) * (0.35 + 0.65 * max(coast, river));
+  float grain = smoothstep(0.62, 0.95, snoise(q * 160.0) * 0.5 + 0.5);
+  float roads = 1.0 - smoothstep(0.0, 0.03, abs(snoise(q * 22.0)));
+  return clamp(c * (0.25 + 0.9 * grain + 0.5 * roads), 0.0, 1.0);
+}
+vec2 cloudsAt(vec3 p) {
+  vec3 q = vec3(p.x, p.y * 1.4, p.z);
+  vec3 w = vec3(fbm3(q * 1.2 + 3.0), fbm3(q * 1.2 + 7.0), fbm3(q * 1.2 + 11.0));
+  float a = fbm6(q * 2.2 + w * 1.6);
+  float b = fbm6(q * 3.1 + w * 1.2 + 31.0);
+  a = smoothstep(-0.02, 0.55, a + fbm3(q * 11.0) * 0.12);
+  b = smoothstep(0.02, 0.6, b + fbm3(q * 13.0 + 4.0) * 0.12);
+  return vec2(a, b);
+}
+void main() {
+  vec3 p = surf(vUv);
+  if (uPass > 1.5) {
+    gl_FragColor = vec4(cloudsAt(p), 0.0, 1.0);
+    return;
+  }
+  float mtn;
+  float river;
+  float h = landHeight(p, mtn, river);
+  if (uPass < 0.5) {
+    float water;
+    vec3 col = albedoAt(p, h, mtn, river, water);
+    gl_FragColor = vec4(pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2)), water);
+    return;
+  }
+  vec3 Nout = normalize(vec3(p.x, 0.0, p.z));
+  vec3 T = vec3(Nout.z, 0.0, -Nout.x);
+  vec3 B = vec3(0.0, 1.0, 0.0);
+  float eT = uTexel.x * 6.28318530718 * uR * 1.5;
+  float eB = uTexel.y * uH * 1.5;
+  float m1;
+  float r1;
+  float hx1 = max(landHeight(p + T * eT, m1, r1), 0.0);
+  float hx0 = max(landHeight(p - T * eT, m1, r1), 0.0);
+  float hy1 = max(landHeight(p + B * eB, m1, r1), 0.0);
+  float hy0 = max(landHeight(p - B * eB, m1, r1), 0.0);
+  float k = 0.03;
+  vec3 tn = normalize(vec3(-(hx1 - hx0) / (2.0 * eT) * k, -(hy1 - hy0) / (2.0 * eB) * k, 1.0));
+  float water = 1.0 - smoothstep(-0.006, 0.006, h);
+  float city = cityAt(p, h, mtn, river, max(water, river * 0.85));
+  gl_FragColor = vec4(tn * 0.5 + 0.5, city);
+}
+`;
+
+  const HASH_GLSL = `
+float hash13(vec3 p3) {
+  p3 = fract(p3 * 0.1031);
+  p3 += dot(p3, p3.zyx + 31.32);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float vnoise(vec3 x) {
+  vec3 i = floor(x);
+  vec3 f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  float n000 = hash13(i);
+  float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+  float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+  float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+  float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+  float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+  float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+  float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+  return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+             mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
+}
+`;
+
+  const SURFACE_VERT = `
+varying vec3 vPos;
+varying vec2 vUv;
+void main() {
+  vPos = position;
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+  const TERRAIN_FRAG = `
+uniform sampler2D uAlbedo;
+uniform sampler2D uNormalMap;
+uniform sampler2D uClouds;
+uniform vec3 uSunObj;
+uniform vec3 uCamObj;
+uniform float uTime;
+uniform float uR;
+uniform float uBand;
+uniform float uWallIn;
+uniform float uCirc;
+varying vec3 vPos;
+varying vec2 vUv;
+${HASH_GLSL}
+// Light reaching a point of the inner surface: blocked by the retaining
+// wall on the sun's side, or by the far side of the ring itself.
+float ringShade(vec3 p, vec3 L) {
+  float s = 1.0;
+  float a = dot(L.xz, L.xz);
+  if (a > 1e-4) {
+    float t = -2.0 * dot(p.xz, L.xz) / a;
+    if (t > 0.0) {
+      float yExit = p.y + t * L.y;
+      s *= smoothstep(uBand * 0.5 - 0.03, uBand * 0.5 + 0.08, abs(yExit));
+    }
+  }
+  if (abs(L.y) > 1e-3) {
+    float yWall = L.y > 0.0 ? uBand * 0.5 : -uBand * 0.5;
+    float t = (yWall - p.y) / L.y;
+    if (t > 0.0) {
+      float r = length(p.xz + t * L.xz);
+      s *= smoothstep(-0.015, 0.015, (uR - uWallIn) - r);
+    }
+  }
+  return s;
+}
+float cloudAt(vec2 uvA, vec2 uvB) {
+  float c = texture2D(uClouds, uvA).r * 0.75 + texture2D(uClouds, uvB).g * 0.55 - 0.16;
+  return smoothstep(0.1, 0.92, clamp(c, 0.0, 1.0));
+}
+void main() {
+  vec3 N = normalize(vec3(-vPos.x, 0.0, -vPos.z));
+  vec3 T = vec3(-N.z, 0.0, N.x);
+  vec3 B = vec3(0.0, 1.0, 0.0);
+  vec3 L = normalize(uSunObj);
+  vec3 toCam = uCamObj - vPos;
+  float camDist = length(toCam);
+  vec3 V = toCam / max(camDist, 1e-4);
+
+  vec4 A = texture2D(uAlbedo, vUv);
+  vec4 Nm = texture2D(uNormalMap, vUv);
+  vec3 albedo = pow(A.rgb, vec3(2.2));
+  float water = A.a;
+  vec3 tn = Nm.xyz * 2.0 - 1.0;
+  vec3 n = normalize(T * tn.x + B * tn.y + N * max(tn.z, 0.15));
+  float city = Nm.a;
+
+  float closeUp = (1.0 - smoothstep(1.0, 4.2, camDist)) * (1.0 - water);
+  if (closeUp > 0.001) {
+    float d1 = vnoise(vPos * 230.0);
+    float d2 = vnoise(vPos * 690.0 + 11.0);
+    albedo *= mix(1.0, 0.74 + 0.36 * d1 + 0.16 * d2, closeUp);
+    vec3 jitter = T * (vnoise(vPos * 310.0 + 3.0) - 0.5) + B * (vnoise(vPos * 310.0 + 17.0) - 0.5);
+    n = normalize(n + jitter * 0.45 * closeUp);
+  }
+
+  float drift = uTime * 0.0016;
+  vec2 uvA = vec2(vUv.x + drift, vUv.y);
+  vec2 uvB = vec2(vUv.x - drift * 0.61 + 0.37, vUv.y);
+  float cloud = cloudAt(uvA, uvB);
+
+  float NdLg = dot(N, L);
+  float shade = ringShade(vPos, L);
+  float day = smoothstep(-0.04, 0.12, NdLg) * shade;
+  vec2 off = vec2(dot(L, T) / uCirc, dot(L, B) / uBand) * (0.02 / max(NdLg, 0.18));
+  float cloudShade = 1.0 - 0.62 * cloudAt(uvA + off, uvB + off);
+
+  vec3 sunCol = vec3(1.0, 0.95, 0.86) * 3.1;
+  vec3 skyCol = vec3(0.30, 0.50, 0.85);
+  float diff = max(dot(n, L), 0.0);
+  vec3 col = albedo * (sunCol * diff * day * cloudShade + skyCol * (0.035 + 0.2 * day));
+
+  vec3 H = normalize(L + V);
+  float nh = max(dot(N, H), 0.0);
+  float glint = pow(nh, 240.0) * 2.4 + pow(nh, 26.0) * 0.1;
+  col += sunCol * glint * water * day * cloudShade * (1.0 - cloud);
+
+  vec3 cloudCol = sunCol * (0.5 * max(NdLg, 0.0) + 0.07) * day + skyCol * 0.05 + vec3(0.008);
+  col = mix(col, cloudCol, cloud * 0.9);
+
+  float nightF = 1.0 - smoothstep(0.0, 0.3, day);
+  col += vec3(1.0, 0.64, 0.3) * city * 2.2 * (1.0 - cloud * 0.85) * nightF;
+
+  float fres = pow(1.0 - max(dot(N, V), 0.0), 5.0);
+  float edge = smoothstep(0.6, 1.0, abs(vPos.y) / (uBand * 0.5));
+  float hazeAmt = clamp(fres * 0.75 + edge * edge * 0.3, 0.0, 0.85) * (0.25 + 0.75 * day);
+  vec3 hazeCol = skyCol * (0.1 + 1.5 * day) + sunCol * 0.04 * day;
+  col = mix(col, hazeCol, hazeAmt);
+
+  float q = NdLg / 0.07;
+  col += vec3(1.0, 0.42, 0.16) * exp(-q * q) * shade * 0.07;
+
+  col = vec3(1.0) - exp(-col * 1.12);
+  gl_FragColor = vec4(pow(col, vec3(1.0 / 2.2)), 1.0);
+}
+`;
+
+  // Outer hull: brushed gunmetal plating with real panel seams that fade out
+  // (instead of shimmering) once a panel is smaller than a pixel, a dark
+  // spine, edge trim and two chasing rows of blue running lights.
+  const HULL_FRAG = `
+uniform vec3 uSunObj;
+uniform vec3 uCamObj;
+uniform float uTime;
+varying vec3 vPos;
+varying vec2 vUv;
+${HASH_GLSL}
+void main() {
+  vec3 N = normalize(vec3(vPos.x, 0.0, vPos.z));
+  vec3 L = normalize(uSunObj);
+  vec3 V = normalize(uCamObj - vPos);
+
+  vec2 g = vec2(vUv.x * 1152.0, vUv.y * 7.0);
+  vec2 cell = floor(g);
+  vec2 f = fract(g);
+  vec2 fw = fwidth(g);
+  float aa = clamp(1.0 - max(fw.x, fw.y * 0.4) * 1.4, 0.0, 1.0);
+  vec2 sw = max(fw * 1.25, vec2(0.035, 0.03));
+  float seam = smoothstep(0.0, sw.x, f.x) * smoothstep(0.0, sw.x, 1.0 - f.x)
+             * smoothstep(0.0, sw.y, f.y) * smoothstep(0.0, sw.y, 1.0 - f.y);
+  seam = mix(1.0, seam, aa);
+  float bx = vUv.x * 48.0;
+  float bf = fract(bx);
+  float bw = max(fwidth(bx) * 1.5, 0.006);
+  float bigSeam = smoothstep(0.0, bw, bf) * smoothstep(0.0, bw, 1.0 - bf);
+
+  float pv = hash12(cell + vec2(floor(bx) * 13.0, 0.0));
+  vec3 base = mix(vec3(0.050, 0.056, 0.066), vec3(0.105, 0.112, 0.125), pv);
+  float y = vUv.y;
+  float spine = 1.0 - smoothstep(0.0, 0.04, abs(y - 0.5));
+  float trim = smoothstep(0.9, 0.94, abs(y - 0.5) * 2.0);
+  base = mix(base, vec3(0.026, 0.03, 0.036), spine * 0.85);
+  base = mix(base, vec3(0.15, 0.158, 0.172), trim * 0.65);
+  base *= mix(0.42, 1.0, seam) * mix(0.3, 1.0, bigSeam);
+
+  float NdL = max(dot(N, L), 0.0);
+  vec3 H = normalize(L + V);
+  float shin = mix(22.0, 140.0, pv);
+  float spec = pow(max(dot(N, H), 0.0), shin) * (0.25 + 0.5 * pv);
+  vec3 sunCol = vec3(1.0, 0.95, 0.86) * 3.1;
+  float fres = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+  vec3 Rf = reflect(-V, N);
+  vec3 env = mix(vec3(0.012, 0.016, 0.024), vec3(0.09, 0.12, 0.17), clamp(Rf.y * 0.5 + 0.5, 0.0, 1.0));
+  vec3 col = base * (sunCol * NdL * 0.8 + vec3(0.035, 0.045, 0.06));
+  col += sunCol * spec * NdL * seam;
+  col += env * (0.2 + 0.8 * fres) * 0.55;
+
+  float lx = vUv.x * 288.0;
+  float lw = fwidth(lx);
+  float dotm = 1.0 - smoothstep(0.07, 0.07 + lw * 1.5 + 0.02, abs(fract(lx) - 0.5));
+  dotm = mix(0.18, dotm, clamp(1.0 - lw * 3.0, 0.0, 1.0));
+  float rowW = max(fwidth(y) * 1.2, 0.004);
+  float rowsM = (1.0 - smoothstep(0.0, rowW, abs(y - 0.24))) + (1.0 - smoothstep(0.0, rowW, abs(y - 0.76)));
+  float blink = 0.55 + 0.45 * sin(uTime * 1.6 + floor(lx) * 0.41);
+  col += vec3(0.32, 0.72, 1.0) * rowsM * dotm * blink * 1.6;
+
+  col = vec3(1.0) - exp(-col * 1.12);
+  gl_FragColor = vec4(pow(col, vec3(1.0 / 2.2)), 1.0);
+}
+`;
+
+  // Stars: a hot white core in the area's colour, a soft glow, a slow
+  // twinkle, a size that grows with how connected the note is, and an
+  // expanding ring when the note was just written. aFrom + uMorph glide the
+  // whole field to its new layout after a live vault change.
+  const BEACON_VERT = `
+attribute float aSize;
+attribute float aSeed;
+attribute float aBirth;
+attribute vec3 aFrom;
+uniform float uTime;
+uniform float uMorph;
+uniform float uScale;
+uniform float uMaxPx;
+varying vec3 vCol;
+varying float vPulse;
+void main() {
+  vec3 p = mix(aFrom, position, uMorph);
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  float age = uTime - aBirth;
+  vPulse = (age >= 0.0 && age < 7.0) ? 1.0 - age / 7.0 : 0.0;
+  float tw = 0.86 + 0.14 * sin(uTime * (0.9 + aSeed * 1.7) + aSeed * 37.0);
+  vCol = color;
+  float size = aSize * tw * (1.0 + 2.6 * vPulse);
+  gl_PointSize = clamp(size * uScale / max(0.05, -mv.z), 1.0, uMaxPx);
+  gl_Position = projectionMatrix * mv;
+}
+`;
+  const BEACON_FRAG = `
+varying vec3 vCol;
+varying float vPulse;
+void main() {
+  vec2 c = gl_PointCoord - vec2(0.5);
+  float d = length(c) * 2.0;
+  if (d > 1.0) discard;
+  float core = 1.0 - smoothstep(0.0, 0.28, d);
+  float glow = exp(-d * d * 6.5);
+  float ringR = (1.0 - vPulse) * 0.92;
+  float ring = vPulse > 0.0 ? (1.0 - smoothstep(0.0, 0.08, abs(d - ringR))) * vPulse : 0.0;
+  vec3 col = mix(vCol, vec3(1.0), core * 0.75);
+  float a = clamp(glow * 0.9 + core + ring * 1.2, 0.0, 1.0);
+  gl_FragColor = vec4(col * (1.0 + ring * 0.8), a);
+}
+`;
+  const DUST_VERT = `
+attribute vec3 aFrom;
+attribute float aSeed;
+uniform float uTime;
+uniform float uMorph;
+uniform float uScale;
+uniform float uMaxPx;
+varying vec3 vCol;
+varying float vTw;
+void main() {
+  vec3 p = mix(aFrom, position, uMorph);
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  vCol = color;
+  vTw = 0.7 + 0.3 * sin(uTime * (0.6 + aSeed) + aSeed * 61.0);
+  gl_PointSize = clamp(0.034 * uScale / max(0.05, -mv.z), 1.0, uMaxPx);
+  gl_Position = projectionMatrix * mv;
+}
+`;
+  const DUST_FRAG = `
+uniform float uOpacity;
+varying vec3 vCol;
+varying float vTw;
+void main() {
+  float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
+  if (d > 1.0) discard;
+  gl_FragColor = vec4(vCol, exp(-d * d * 5.0) * uOpacity * vTw);
+}
+`;
+  // Links: aT runs 0→1 along each curve. Static terrain arcs fade at their
+  // ends; focus links carry a pulse flowing from the selected star outward.
+  const LINK_VERT = `
+attribute float aT;
+varying vec3 vCol;
+varying float vT;
+void main() {
+  vCol = color;
+  vT = aT;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+  const LINK_FRAG = `
+uniform float uTime;
+uniform float uOpacity;
+uniform float uFlow;
+varying vec3 vCol;
+varying float vT;
+void main() {
+  float ends = smoothstep(0.0, 0.14, vT) * smoothstep(0.0, 0.14, 1.0 - vT);
+  float flow = 0.45 + 0.55 * sin(vT * 18.0 - uTime * 3.2);
+  float a = uOpacity * mix(0.35 + 0.65 * ends, flow, uFlow);
+  gl_FragColor = vec4(vCol, a);
+}
+`;
+
+  // Where the sun sits, as seen from the home camera (world space). It is
+  // pinned to the ring's frame at build time, so dragging the Galaxy turns
+  // the light with the ring and the terminator stays where the eye expects.
+  const SUN_WORLD = new THREE.Vector3(-.62, .48, .62).normalize();
+  const SUN_RING = new THREE.Vector3();
+  const ringUniforms = {
+    uSunObj: { value: new THREE.Vector3(0, 1, 0) },
+    uCamObj: { value: new THREE.Vector3(0, 0, 10) },
+    uTime: { value: 0 },
+  };
+  const mats = {};
+  let haloMaps = null;
+  let bakeFailed = false;
+
+  function flatTexture(r, g, b, a) {
+    const tex = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1, THREE.RGBAFormat);
     tex.needsUpdate = true;
     return tex;
   }
 
-  /* Inner habitable surface — a sharp 4K map with hard coastlines, terrain
-     ridges, rivers, ice, cloud lanes, and distinct retaining-wall shadows. */
-  function haloTerrainTexture() {
-    const W = 4096, H = 512;
-    const c = document.createElement('canvas');
-    c.width = W; c.height = H;
-    const ctx = c.getContext('2d');
-    const sea = ctx.createLinearGradient(0, 0, 0, H);
-    sea.addColorStop(0, '#111b24'); sea.addColorStop(.09, '#183849');
-    sea.addColorStop(.24, '#17627f'); sea.addColorStop(.5, '#237fa2');
-    sea.addColorStop(.76, '#17627f'); sea.addColorStop(.91, '#183849');
-    sea.addColorStop(1, '#111b24');
-    ctx.fillStyle = sea; ctx.fillRect(0, 0, W, H);
-
-    ctx.strokeStyle = 'rgba(170,225,250,.08)';
-    ctx.lineWidth = 1;
-    for (let y = 64; y < H - 64; y += 32) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
-    }
-
-    let s = 7;
-    const rnd = () => rand(s++);
-    const drawPolygon = (points, off, fill, stroke, width = 2) => {
-      ctx.beginPath();
-      ctx.moveTo(points[0][0] + off, points[0][1]);
-      for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0] + off, points[i][1]);
-      ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
-      ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.stroke();
-    };
-
-    const LAND = ['#355b38', '#3f7041', '#607340', '#756e3e', '#8a7947'];
-    for (let i = 0; i < 36; i++) {
-      const cx = rnd() * W, cy = 76 + rnd() * (H - 152);
-      const rx = 48 + rnd() * 150, ry = 24 + rnd() * 72;
-      const points = [];
-      const count = 22 + Math.floor(rnd() * 12);
-      for (let p = 0; p < count; p++) {
-        const a = p / count * Math.PI * 2;
-        const rough = .72 + rnd() * .42;
-        points.push([cx + Math.cos(a) * rx * rough, cy + Math.sin(a) * ry * rough]);
-      }
-      const color = LAND[Math.floor(rnd() * LAND.length)];
-      for (const off of [-W, 0, W]) {
-        drawPolygon(points, off, color, 'rgba(183,203,137,.56)', 2.2);
-        ctx.strokeStyle = 'rgba(28,52,31,.72)'; ctx.lineWidth = 1.2;
-        for (let ridge = 0; ridge < 5; ridge++) {
-          const yy = cy + (ridge - 2) * ry * .22;
-          ctx.beginPath();
-          ctx.moveTo(cx - rx * .62 + off, yy);
-          ctx.bezierCurveTo(cx - rx * .22 + off, yy - 18, cx + rx * .18 + off, yy + 20, cx + rx * .62 + off, yy - 4);
-          ctx.stroke();
-        }
-        ctx.strokeStyle = 'rgba(134,211,238,.74)'; ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.moveTo(cx - rx * .12 + off, cy - ry * .6);
-        ctx.bezierCurveTo(cx + rx * .08 + off, cy - ry * .15, cx - rx * .18 + off, cy + ry * .15, cx + rx * .25 + off, cy + ry * .62);
-        ctx.stroke();
-      }
-    }
-
-    for (let i = 0; i < 18; i++) {
-      const cx = rnd() * W, top = rnd() < .5;
-      const cy = top ? 50 + rnd() * 34 : H - 50 - rnd() * 34;
-      const rx = 24 + rnd() * 58, ry = 8 + rnd() * 18;
-      const points = [];
-      for (let p = 0; p < 12; p++) {
-        const a = p / 12 * Math.PI * 2;
-        points.push([cx + Math.cos(a) * rx * (.74 + rnd() * .32), cy + Math.sin(a) * ry * (.74 + rnd() * .32)]);
-      }
-      for (const off of [-W, 0, W]) drawPolygon(points, off, '#d8e7ec', 'rgba(255,255,255,.72)', 1.5);
-    }
-
-    ctx.lineCap = 'round';
-    for (let i = 0; i < 92; i++) {
-      const px = rnd() * W, py = 40 + rnd() * (H - 80);
-      const len = 40 + rnd() * 180, amp = 4 + rnd() * 18;
-      ctx.globalAlpha = .18 + rnd() * .34;
-      ctx.strokeStyle = '#eef9ff'; ctx.lineWidth = 2 + rnd() * 5;
-      for (const off of [-W, 0, W]) {
-        ctx.beginPath(); ctx.moveTo(px - len * .5 + off, py);
-        ctx.bezierCurveTo(px - len * .18 + off, py - amp, px + len * .18 + off, py + amp, px + len * .5 + off, py);
-        ctx.stroke();
-      }
-    }
-    ctx.globalAlpha = 1; ctx.lineCap = 'butt';
-
-    const atm = ctx.createLinearGradient(0, 0, 0, H);
-    atm.addColorStop(0, 'rgba(5,10,16,.97)'); atm.addColorStop(.035, 'rgba(19,35,47,.92)');
-    atm.addColorStop(.09, 'rgba(105,182,226,.26)'); atm.addColorStop(.16, 'rgba(105,182,226,.04)');
-    atm.addColorStop(.5, 'rgba(255,255,255,0)');
-    atm.addColorStop(.84, 'rgba(105,182,226,.04)'); atm.addColorStop(.91, 'rgba(105,182,226,.26)');
-    atm.addColorStop(.965, 'rgba(19,35,47,.92)'); atm.addColorStop(1, 'rgba(5,10,16,.97)');
-    ctx.fillStyle = atm; ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = 'rgba(176,226,255,.72)';
-    ctx.fillRect(0, 43, W, 2); ctx.fillRect(0, H - 45, W, 2);
-    return finishHaloTexture(c);
+  function buildMaterials() {
+    if (mats.beacon) return;
+    const shared = (extra) => Object.assign({}, ringUniforms, extra);
+    mats.terrain = new THREE.ShaderMaterial({
+      vertexShader: SURFACE_VERT, fragmentShader: TERRAIN_FRAG, side: THREE.BackSide,
+      extensions: { derivatives: true },
+      uniforms: shared({
+        uAlbedo: { value: flatTexture(22, 52, 82, 255) },
+        uNormalMap: { value: flatTexture(128, 128, 255, 0) },
+        uClouds: { value: flatTexture(0, 0, 0, 255) },
+        uR: { value: RING_R }, uBand: { value: RING_BAND }, uWallIn: { value: WALL_IN },
+        uCirc: { value: Math.PI * 2 * RING_R },
+      }),
+    });
+    mats.hull = new THREE.ShaderMaterial({
+      vertexShader: SURFACE_VERT, fragmentShader: HULL_FRAG,
+      extensions: { derivatives: true }, uniforms: shared({}),
+    });
+    const pointUniforms = () => shared({ uMorph: { value: 1 }, uScale: { value: 400 }, uMaxPx: { value: 72 } });
+    mats.beacon = new THREE.ShaderMaterial({
+      vertexShader: BEACON_VERT, fragmentShader: BEACON_FRAG, uniforms: pointUniforms(),
+      vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    mats.dust = new THREE.ShaderMaterial({
+      vertexShader: DUST_VERT, fragmentShader: DUST_FRAG,
+      uniforms: Object.assign(pointUniforms(), { uOpacity: { value: .55 } }),
+      vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    mats.links = new THREE.ShaderMaterial({
+      vertexShader: LINK_VERT, fragmentShader: LINK_FRAG,
+      uniforms: shared({ uOpacity: { value: LINK_OPACITY }, uFlow: { value: 0 } }),
+      vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    mats.focus = new THREE.ShaderMaterial({
+      vertexShader: LINK_VERT, fragmentShader: LINK_FRAG,
+      uniforms: shared({ uOpacity: { value: .9 }, uFlow: { value: 1 } }),
+      vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
   }
 
-  /* Outer hull — a 4K hard-surface panel map with bevel lines, structural
-     channels, center rails, and precise blue running lights. */
-  function haloHullTexture() {
-    const W = 4096, H = 512;
-    const c = document.createElement('canvas');
-    c.width = W; c.height = H;
-    const ctx = c.getContext('2d');
-    const base = ctx.createLinearGradient(0, 0, 0, H);
-    base.addColorStop(0, '#4b5661'); base.addColorStop(.08, '#26313b');
-    base.addColorStop(.5, '#121b23'); base.addColorStop(.92, '#26313b'); base.addColorStop(1, '#4b5661');
-    ctx.fillStyle = base; ctx.fillRect(0, 0, W, H);
-
-    const cols = 64, rows = 8, cellW = W / cols, cellH = H / rows;
-    for (let row = 0; row < rows; row++) {
-      for (let col = 0; col < cols; col++) {
-        const x = col * cellW, y = row * cellH;
-        const inset = 4 + ((row + col) % 3);
-        ctx.fillStyle = (row + col) % 2 ? 'rgba(82,97,109,.24)' : 'rgba(7,13,19,.34)';
-        ctx.fillRect(x + inset, y + 5, cellW - inset * 2, cellH - 10);
-        ctx.strokeStyle = 'rgba(148,172,188,.28)'; ctx.lineWidth = 1.5;
-        ctx.strokeRect(x + inset, y + 5, cellW - inset * 2, cellH - 10);
-        ctx.strokeStyle = 'rgba(0,0,0,.7)'; ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.moveTo(x + inset, y + cellH - 6); ctx.lineTo(x + cellW - inset, y + cellH - 6); ctx.stroke();
-      }
+  /* One-time GPU bake of the Halo surface. Returns false when there is no
+     WebGL renderer yet (the tick retries) — the ring shows a plain ocean
+     until then, for a frame or two at most. */
+  function bakeHaloMaps() {
+    if (haloMaps) return true;
+    if (bakeFailed || !haloWorld || typeof renderer === 'undefined' || !renderer || typeof renderer.setRenderTarget !== 'function') return false;
+    const disposable = [];
+    try {
+      const caps = renderer.capabilities || {};
+      const maxTex = caps.maxTextureSize || 4096;
+      const small = Math.min(window.innerWidth || 0, window.innerHeight || 0) < 700;
+      const W = Math.min(small ? 4096 : 8192, maxTex);
+      const H = Math.max(64, W / 32);
+      const aniso = caps.getMaxAnisotropy ? Math.min(8, caps.getMaxAnisotropy()) : 1;
+      const target = (w, h) => {
+        const rt = new THREE.WebGLRenderTarget(w, h, {
+          wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping,
+          minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
+          format: THREE.RGBAFormat, type: THREE.UnsignedByteType,
+          generateMipmaps: true, depthBuffer: false, stencilBuffer: false,
+        });
+        rt.texture.anisotropy = aniso;
+        return rt;
+      };
+      const maps = { albedo: target(W, H), normal: target(W, H), clouds: target(W / 2, H / 2) };
+      const mat = new THREE.ShaderMaterial({
+        vertexShader: BAKE_VERT, fragmentShader: BAKE_FRAG, depthTest: false, depthWrite: false,
+        uniforms: { uPass: { value: 0 }, uR: { value: RING_R }, uH: { value: RING_BAND }, uTexel: { value: new THREE.Vector2(1 / W, 1 / H) } },
+      });
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+      quad.frustumCulled = false;
+      disposable.push(mat, quad.geometry);
+      const bakeScene = new THREE.Scene();
+      bakeScene.add(quad);
+      const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const prevTarget = renderer.getRenderTarget();
+      [['albedo', 0], ['normal', 1], ['clouds', 2]].forEach(([key, pass]) => {
+        mat.uniforms.uPass.value = pass;
+        renderer.setRenderTarget(maps[key]);
+        renderer.render(bakeScene, cam);
+      });
+      renderer.setRenderTarget(prevTarget);
+      const u = mats.terrain.uniforms;
+      u.uAlbedo.value = maps.albedo.texture;
+      u.uNormalMap.value = maps.normal.texture;
+      u.uClouds.value = maps.clouds.texture;
+      haloMaps = maps;
+      return true;
+    } catch (err) {
+      bakeFailed = true;
+      console.warn('Halo surface bake failed; the ring keeps its plain ocean.', err);
+      return false;
+    } finally {
+      disposable.forEach((d) => d.dispose());
     }
-
-    ctx.lineWidth = 3;
-    for (let x = 0; x < W; x += 256) {
-      ctx.strokeStyle = 'rgba(5,10,14,.92)';
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 70, H * .5); ctx.lineTo(x, H); ctx.stroke();
-      ctx.strokeStyle = 'rgba(103,132,151,.34)';
-      ctx.beginPath(); ctx.moveTo(x + 6, 0); ctx.lineTo(x + 76, H * .5); ctx.lineTo(x + 6, H); ctx.stroke();
-    }
-
-    ctx.fillStyle = 'rgba(3,8,12,.9)'; ctx.fillRect(0, H * .46, W, H * .08);
-    ctx.fillStyle = 'rgba(92,177,224,.34)'; ctx.fillRect(0, H * .495, W, 3);
-    for (const y of [H * .2, H * .8]) {
-      for (let x = 20; x < W; x += 72) {
-        ctx.fillStyle = 'rgba(84,184,244,.22)'; ctx.fillRect(x - 5, y - 5, 18, 12);
-        ctx.fillStyle = '#bceaff'; ctx.fillRect(x, y - 2, 8, 4);
-      }
-    }
-    ctx.fillStyle = 'rgba(196,222,235,.58)';
-    ctx.fillRect(0, 5, W, 2); ctx.fillRect(0, H - 7, W, 2);
-    return finishHaloTexture(c);
   }
 
-  /* The Ring itself — high-segment scene geometry with a readable terrain
-     face, metallic shell, raised structural ribs, hard rim rails, and a thin
-     atmosphere. Nothing is blurred into a generic glowing circle. */
+  /* The Ring itself: terrain inside, plated hull outside, retaining walls
+     with a real lip rising from the terrain's edges, and quiet structural
+     ribs. Everything rides the spinner, which turns around the ring's axis. */
   function buildHaloWorld() {
+    buildMaterials();
     const ring = new THREE.Group();
     const tilt = new THREE.Group();
     tilt.rotation.x = Math.PI / 2;
@@ -371,82 +861,91 @@
     tilt.add(spinner);
     ring.add(tilt);
 
-    const R = RING_R, BAND = RING_BAND, HULL = .14, SEGMENTS = 768;
-    const terrainTex = haloTerrainTexture();
-    const hullTex = haloHullTexture();
-    const terrain = new THREE.Mesh(
-      new THREE.CylinderGeometry(R, R, BAND - .09, SEGMENTS, 3, true),
-      new THREE.MeshPhongMaterial({
-        map: terrainTex, side: THREE.BackSide,
-        emissive: 0x07141d, emissiveIntensity: .58,
-        specular: 0xb9e9ff, shininess: 22,
-      })
-    );
-    const hull = new THREE.Mesh(
-      new THREE.CylinderGeometry(R + HULL, R + HULL, BAND, SEGMENTS, 4, true),
-      new THREE.MeshPhongMaterial({
-        map: hullTex, color: 0xffffff,
-        emissive: 0x061019, emissiveIntensity: .35,
-        specular: 0xd7efff, shininess: 105,
-      })
-    );
+    const R = RING_R, BAND = RING_BAND, SEGMENTS = 768;
+    const terrain = new THREE.Mesh(new THREE.CylinderGeometry(R, R, BAND, SEGMENTS, 1, true), mats.terrain);
+    const hull = new THREE.Mesh(new THREE.CylinderGeometry(R + HULL, R + HULL, BAND + WALL_LIP * 2, SEGMENTS, 1, true), mats.hull);
+    spinner.add(terrain, hull);
+
     const wallMat = new THREE.MeshPhongMaterial({
-      color: 0x35434d, emissive: 0x09141d, specular: 0xaedcff,
-      shininess: 90, side: THREE.DoubleSide,
+      color: 0x2c353e, emissive: 0x0a1016, specular: 0x9fb4c6, shininess: 60, side: THREE.DoubleSide,
     });
-    const wallTop = new THREE.Mesh(new THREE.RingGeometry(R - .03, R + HULL + .03, SEGMENTS, 2), wallMat);
-    wallTop.rotation.x = -Math.PI / 2;
-    wallTop.position.y = BAND / 2;
-    const wallBot = wallTop.clone();
-    wallBot.position.y = -BAND / 2;
+    const wallGeo = new THREE.RingGeometry(R - WALL_IN, R + HULL + .012, SEGMENTS, 1);
+    const lipGeo = new THREE.CylinderGeometry(R - WALL_IN, R - WALL_IN, WALL_LIP, SEGMENTS, 1, true);
+    for (const side of [1, -1]) {
+      for (const lift of [0, WALL_LIP]) {
+        const wall = new THREE.Mesh(wallGeo, wallMat);
+        wall.rotation.x = -Math.PI / 2;
+        wall.position.y = side * (BAND / 2 + lift);
+        spinner.add(wall);
+      }
+      const lip = new THREE.Mesh(lipGeo, wallMat);
+      lip.position.y = side * (BAND / 2 + WALL_LIP / 2);
+      spinner.add(lip);
+    }
 
-    const railMat = new THREE.MeshPhongMaterial({
-      color: 0x627583, emissive: 0x0a1c27, specular: 0xd5f2ff, shininess: 130,
-    });
-    const railTop = new THREE.Mesh(new THREE.TorusGeometry(R + .045, .058, 12, SEGMENTS), railMat);
-    railTop.rotation.x = Math.PI / 2; railTop.position.y = BAND / 2;
-    const railBot = railTop.clone(); railBot.position.y = -BAND / 2;
-
-    const ribGeo = new THREE.BoxGeometry(.035, BAND * .7, .14);
-    const ribMat = new THREE.MeshPhongMaterial({ color: 0x536573, emissive: 0x08141d, specular: 0xb8e3fb, shininess: 96 });
-    const ribs = new THREE.InstancedMesh(ribGeo, ribMat, 72);
+    const RIBS = 48;
+    const ribGeo = new THREE.BoxGeometry(.028, BAND + WALL_LIP * 2 + .02, .05);
+    const ribMat = new THREE.MeshPhongMaterial({ color: 0x222a31, emissive: 0x06090c, specular: 0x7f95a8, shininess: 60 });
+    const ribs = new THREE.InstancedMesh(ribGeo, ribMat, RIBS);
     const rib = new THREE.Object3D();
-    for (let i = 0; i < 72; i++) {
-      const a = i / 72 * Math.PI * 2;
-      rib.position.set(Math.cos(a) * (R + HULL + .012), 0, Math.sin(a) * (R + HULL + .012));
+    for (let i = 0; i < RIBS; i++) {
+      const a = i / RIBS * Math.PI * 2;
+      rib.position.set(Math.cos(a) * (R + HULL + .02), 0, Math.sin(a) * (R + HULL + .02));
       rib.rotation.y = -a;
       rib.updateMatrix();
       ribs.setMatrixAt(i, rib.matrix);
     }
     ribs.instanceMatrix.needsUpdate = true;
+    spinner.add(ribs);
 
-    const atmo = new THREE.Mesh(
-      new THREE.CylinderGeometry(R - .055, R - .055, BAND * .78, SEGMENTS, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0x8fdcff, transparent: true, opacity: .052, side: THREE.BackSide,
-        blending: THREE.AdditiveBlending, depthWrite: false,
-      })
-    );
-    const airRailMat = new THREE.MeshBasicMaterial({
-      color: 0x8cddff, transparent: true, opacity: .19,
-      blending: THREE.AdditiveBlending, depthWrite: false,
-    });
-    const airTop = new THREE.Mesh(new THREE.TorusGeometry(R - .06, .018, 8, SEGMENTS), airRailMat);
-    airTop.rotation.x = Math.PI / 2; airTop.position.y = BAND * .39;
-    const airBot = airTop.clone(); airBot.position.y = -BAND * .39;
-    spinner.add(terrain, hull, wallTop, wallBot, railTop, railBot, ribs, atmo, airTop, airBot);
+    // The walls, lip and ribs use ordinary lit materials; this light matches
+    // the sun the shaders use (its position is set once SUN_RING is known).
+    const sun = new THREE.DirectionalLight(0xfff1dc, 1.55);
+    const fill = new THREE.AmbientLight(0x24323f, .8);   // shadowed metal stays readable as structure
+    ring.add(sun, sun.target, fill);
 
-    const sun = new THREE.DirectionalLight(0xfff2d7, 1.7);
-    sun.position.set(-8, 10, 7);
-    const coolFill = new THREE.DirectionalLight(0x7dcfff, .48);
-    coolFill.position.set(7, -3, -5);
-    const fill = new THREE.AmbientLight(0x263947, .62);
-    ring.add(sun, coolFill, fill);
+    focusMarker = obsidianMarker();
+    spinner.add(focusMarker);
 
     ring.rotation.set(.96, .08, -.27);
     ring.position.set(0, -.15, -1.55);
     ring.userData.spinner = spinner;
+    ring.userData.sun = sun;
     return ring;
+  }
+
+  // The note open in Obsidian wears a slowly pulsing violet halo.
+  function obsidianMarker() {
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const g = c.getContext('2d');
+    g.strokeStyle = 'rgba(255,255,255,.95)'; g.lineWidth = 7;
+    g.beginPath(); g.arc(64, 64, 44, 0, Math.PI * 2); g.stroke();
+    g.strokeStyle = 'rgba(255,255,255,.4)'; g.lineWidth = 3;
+    g.beginPath(); g.arc(64, 64, 58, 0, Math.PI * 2); g.stroke();
+    const marker = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: new THREE.CanvasTexture(c), color: 0xa48bff, transparent: true,
+      depthWrite: false, blending: THREE.AdditiveBlending, opacity: .9,
+    }));
+    marker.scale.set(.3, .3, 1);
+    marker.visible = false;
+    return marker;
+  }
+
+  function ensureWorld() {
+    if (galaxy) return;
+    galaxy = new THREE.Group();
+    galaxy.visible = false;
+    haloWorld = buildHaloWorld();
+    galaxy.add(starfield(), haloWorld);
+    galaxy.rotation.x = -.08;
+    scene.add(galaxy);
+    galaxy.updateMatrixWorld(true);
+    SUN_RING.copy(SUN_WORLD).transformDirection(new THREE.Matrix4().copy(haloWorld.matrixWorld).invert());
+    haloWorld.userData.sun.position.copy(SUN_RING).multiplyScalar(30);
+    raycaster = new THREE.Raycaster();
+    raycaster.params.Points.threshold = .13;
+    bakeHaloMaps();
   }
 
   /* The whole vault lives ON the Halo. Each area of the vault (a top-level
@@ -502,36 +1001,145 @@
     return positions;
   }
 
+  /* Dust: one grain per file up to the cap. Each grain keeps the same random
+     spot inside its area's arc from build to build (the generator is seeded
+     by the area's name), so a live rebuild can glide every grain from where
+     it was to where its arc now ends up. */
   const DUST_MAX = 30000;
-  function buildDust(data, arcs, colorFor) {
+  function buildDust(data, arcs, prevArcs, colorFor) {
     const other = data.otherFiles || {};
     const total = Object.values(other).reduce((sum, n) => sum + n, 0);
     if (!total) return null;
-    const scale = Math.min(1, DUST_MAX / total);   // one grain per file up to the cap
-    const pos = [], col = [];
+    const scale = Math.min(1, DUST_MAX / total);
+    const pos = [], from = [], col = [], seeds = [];
     for (const [group, count] of Object.entries(other)) {
       const arc = arcs.get(group);
       if (!arc) continue;
+      const was = prevArcs && prevArcs.get(group);
       const next = prng(hash(group));
-      const c = new THREE.Color(colorFor(group)).multiplyScalar(.6);
       const grains = Math.max(1, Math.round(count * scale));
+      // Still one grain per file, but a crowded arc glows instead of turning
+      // into a solid slab: grains dim with how tightly their arc is packed.
+      const perUnit = grains / Math.max(.05, arc.span * RING_R);
+      const c = new THREE.Color(colorFor(group)).multiplyScalar(.62 * Math.max(.1, Math.min(1, 300 / perUnit)));
       for (let i = 0; i < grains; i++) {
-        const theta = arc.start + arc.span * next();
+        const u = next();
         const y = (next() - .5) * RING_BAND * .84;
         const r = RING_R - .012 - next() * .035;
+        const theta = arc.start + arc.span * u;
         pos.push(Math.cos(theta) * r, y, Math.sin(theta) * r);
+        const t0 = was ? was.start + was.span * u : theta;
+        from.push(Math.cos(t0) * r, y, Math.sin(t0) * r);
         col.push(c.r, c.g, c.b);
+        seeds.push(next());
       }
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('aFrom', new THREE.Float32BufferAttribute(from, 3));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-    const dust = new THREE.Points(geo, new THREE.PointsMaterial({
-      size: .03, map: spriteTexture(), vertexColors: true, transparent: true, opacity: .62,
-      blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
-    }));
-    dust.userData.grains = pos.length / 3;
-    return dust;
+    geo.setAttribute('aSeed', new THREE.Float32BufferAttribute(seeds, 1));
+    const grains = new THREE.Points(geo, mats.dust);
+    grains.frustumCulled = false;
+    grains.userData.grains = pos.length / 3;
+    return grains;
+  }
+
+  /* Wikilinks between neighbouring notes run as faint arcs over the terrain.
+     Long links — across the ring — stay hidden until their star is hovered or
+     selected (showFocusLinks), so the interior never fills with a web. */
+  const LINK_OPACITY = .15;   // faint enough that the terrain reads through
+  function buildSurfaceLinks(data) {
+    const SEG = 10, MAX_DT = .55;
+    const pos = [], col = [], tt = [];
+    const ca = new THREE.Color(), cb = new THREE.Color();
+    for (const link of data.links) {
+      const a = nodePositions[link.source], b = nodePositions[link.target];
+      if (!a || !b) continue;
+      const ta = Math.atan2(a.z, a.x);
+      let dt = Math.atan2(b.z, b.x) - ta;
+      if (dt > Math.PI) dt -= Math.PI * 2; else if (dt < -Math.PI) dt += Math.PI * 2;
+      if (Math.abs(dt) > MAX_DT) continue;
+      const ra = Math.hypot(a.x, a.z), rb = Math.hypot(b.x, b.z);
+      const lift = .03 + Math.abs(dt) * .12;
+      ca.copy(baseColors[link.source] || STAR_COLOR);
+      cb.copy(baseColors[link.target] || STAR_COLOR);
+      let px = 0, py = 0, pz = 0;
+      for (let i = 0; i <= SEG; i++) {
+        const t = i / SEG;
+        const th = ta + dt * t, y = a.y + (b.y - a.y) * t, r = ra + (rb - ra) * t - lift * Math.sin(Math.PI * t);
+        const x = Math.cos(th) * r, z = Math.sin(th) * r;
+        if (i) {
+          const t0 = (i - 1) / SEG;
+          pos.push(px, py, pz, x, y, z);
+          col.push(ca.r + (cb.r - ca.r) * t0, ca.g + (cb.g - ca.g) * t0, ca.b + (cb.b - ca.b) * t0,
+            ca.r + (cb.r - ca.r) * t, ca.g + (cb.g - ca.g) * t, ca.b + (cb.b - ca.b) * t);
+          tt.push(t0, t);
+        }
+        px = x; py = y; pz = z;
+      }
+    }
+    if (!pos.length) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    geo.setAttribute('aT', new THREE.Float32BufferAttribute(tt, 1));
+    const lines = new THREE.LineSegments(geo, mats.links);
+    lines.frustumCulled = false;
+    return lines;
+  }
+
+  // Every link of one star: short ones hug the terrain, long ones sweep
+  // through the ring's interior, all carrying a pulse away from the star.
+  function showFocusLinks(nodeId) {
+    if (nodeId === focusLinkFor) return;
+    focusLinkFor = nodeId;
+    const spinner = haloWorld && haloWorld.userData.spinner;
+    if (focusLinks) {
+      if (focusLinks.parent) focusLinks.parent.remove(focusLinks);
+      focusLinks.geometry.dispose();
+      focusLinks = null;
+    }
+    if (!spinner || nodeId == null || nodeId < 0 || !nodePositions[nodeId]) return;
+    const others = (linksByNode.get(nodeId) || []).slice(0, 90);
+    if (!others.length) return;
+    const SEG = 28;
+    const a = nodePositions[nodeId];
+    const ca = baseColors[nodeId] || STAR_COLOR;
+    const pos = [], col = [], tt = [];
+    const c0 = new THREE.Color(), c1 = new THREE.Color();
+    for (const id of others) {
+      const b = nodePositions[id];
+      if (!b) continue;
+      const cb = baseColors[id] || STAR_COLOR;
+      const mid = a.clone().add(b).multiplyScalar(.5);
+      const pull = Math.min(.85, .12 + a.distanceTo(b) / (RING_R * 2.4));
+      const ctrl = new THREE.Vector3(mid.x * (1 - pull), mid.y, mid.z * (1 - pull));
+      let prev = null;
+      for (let i = 0; i <= SEG; i++) {
+        const t = i / SEG, u = 1 - t;
+        const p = new THREE.Vector3(
+          u * u * a.x + 2 * u * t * ctrl.x + t * t * b.x,
+          u * u * a.y + 2 * u * t * ctrl.y + t * t * b.y,
+          u * u * a.z + 2 * u * t * ctrl.z + t * t * b.z);
+        if (prev) {
+          const t0 = (i - 1) / SEG;
+          pos.push(prev.x, prev.y, prev.z, p.x, p.y, p.z);
+          c0.copy(ca).lerp(cb, t0); c1.copy(ca).lerp(cb, t);
+          col.push(c0.r, c0.g, c0.b, c1.r, c1.g, c1.b);
+          tt.push(t0, t);
+        }
+        prev = p;
+      }
+    }
+    if (!pos.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    geo.setAttribute('aT', new THREE.Float32BufferAttribute(tt, 1));
+    focusLinks = new THREE.LineSegments(geo, mats.focus);
+    focusLinks.frustumCulled = false;
+    spinner.add(focusLinks);
   }
 
   // One floating name per arc that is wide enough to carry it.
@@ -553,14 +1161,21 @@
     return sprite;
   }
 
-  function disposeGalaxy() {
-    if (!galaxy) return;
-    scene.remove(galaxy);
-    galaxy.traverse((obj) => {
+  // Take the vault layer off the ring. The ring itself, its materials and
+  // its baked surface stay.
+  function disposeDataLayer() {
+    for (const obj of dataObjects) {
+      if (obj.parent) obj.parent.remove(obj);
       if (obj.geometry) obj.geometry.dispose();
-      if (obj.material) obj.material.dispose();
-    });
-    galaxy = points = linkLines = haloWorld = null;
+      if (obj.isSprite && obj.material) {
+        if (obj.material.map) obj.material.map.dispose();
+        obj.material.dispose();
+      }
+    }
+    dataObjects = [];
+    points = dust = linkLines = null;
+    focusLinkFor = -2;
+    showFocusLinks(-1);
   }
 
   // The deployed page already carries a complete vault topology in
@@ -577,79 +1192,209 @@
   // Returns true once a renderable galaxy exists. setView() calls this before
   // deciding, so tapping Galaxy can no longer land on Core in silence.
   function ensureGalaxyBuilt() {
-    if (galaxy) return true;
+    if (galaxy && points) return true;
     const data = staticGraphData();
     if (!data || !Array.isArray(data.nodes) || !data.nodes.length) return false;
     buildGalaxy(data);
     return !!galaxy;
   }
 
-  function buildGalaxy(data) {
-    disposeGalaxy();
+  const MORPH_S = 1.3;
+  let morphStart = -100;
+
+  /* Lay the vault onto the ring. On a live rebuild every star that already
+     existed glides from its old spot to its new one, a new note drops in from
+     the ring's interior, and anything just written flashes a ring of light. */
+  function buildGalaxy(data, opts = {}) {
+    ensureWorld();
+    const spinner = haloWorld.userData.spinner;
+    const prevData = graphData;
+    const prevPos = new Map();
+    if (prevData && nodePositions.length) {
+      prevData.nodes.forEach((n) => { if (nodePositions[n.id]) prevPos.set(n.path, nodePositions[n.id]); });
+    }
+    const prevArcs = lastArcs;
+    disposeDataLayer();
     graphData = data;
+    hovered = null;
     const arcs = ringArcs(data);
+    lastArcs = arcs;
     nodePositions = layoutGraph(data, arcs);
-    galaxy = new THREE.Group();
-    galaxy.visible = false;
 
     const groupMap = new Map(data.groups.map((g, i) => [g, COLORS[i % COLORS.length]]));
     const colorFor = (g) => groupMap.get(g) ?? COLORS[0];
-    const pos = [], colors = [];
+    const degree = new Array(data.nodes.length).fill(0);
+    linksByNode = new Map();
+    for (const link of data.links) {
+      if (link.source == null || link.target == null) continue;
+      degree[link.source] = (degree[link.source] || 0) + 1;
+      degree[link.target] = (degree[link.target] || 0) + 1;
+      if (!linksByNode.has(link.source)) linksByNode.set(link.source, []);
+      if (!linksByNode.has(link.target)) linksByNode.set(link.target, []);
+      linksByNode.get(link.source).push(link.target);
+      linksByNode.get(link.target).push(link.source);
+    }
+
+    const t = now();
+    const isLive = !!prevData && prevPos.size > 0;
+    const touched = new Set((opts.changes || []).filter((c) => c.type !== 'unlink').map((c) => c.path));
+    const recent = Date.now() - 2 * 24 * 3600 * 1000;
+    const pos = [], from = [], colors = [], sizes = [], seeds = [], births = [];
     baseColors = [];
     for (const node of data.nodes) {
       const p = nodePositions[node.id];
       pos.push(p.x, p.y, p.z);
-      const c = new THREE.Color(groupMap.get(node.group));
+      const before = prevPos.get(node.path);
+      const start = before || (isLive ? p.clone().multiplyScalar((RING_R - .65) / Math.max(.01, Math.hypot(p.x, p.z))).setY(p.y) : p);
+      from.push(start.x, start.y, start.z);
+      const c = new THREE.Color(colorFor(node.group));
       baseColors[node.id] = c.clone();
       colors.push(c.r, c.g, c.b);
+      const modified = Date.parse(node.modified || '');
+      sizes.push(.095 + .05 * Math.min(1, Math.log2(1 + (degree[node.id] || 0)) / 6) + (modified > recent ? .02 : 0));
+      seeds.push(rand(hash(node.path) + 7));
+      births.push(isLive && (!before || touched.has(node.path)) ? t : -1000);
     }
     const pointGeo = new THREE.BufferGeometry();
     pointGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    pointGeo.setAttribute('aFrom', new THREE.Float32BufferAttribute(from, 3));
     nodeColors = new THREE.Float32BufferAttribute(colors, 3);
     pointGeo.setAttribute('color', nodeColors);
-    points = new THREE.Points(pointGeo, new THREE.PointsMaterial({
-      size: .12, map: spriteTexture(), vertexColors: true, transparent: true, opacity: .96,
-      blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
-    }));
+    pointGeo.setAttribute('aSize', new THREE.Float32BufferAttribute(sizes, 1));
+    pointGeo.setAttribute('aSeed', new THREE.Float32BufferAttribute(seeds, 1));
+    pointGeo.setAttribute('aBirth', new THREE.Float32BufferAttribute(births, 1));
+    points = new THREE.Points(pointGeo, mats.beacon);
+    points.frustumCulled = false;
 
-    const linkPos = [];
-    data.links.forEach((link) => {
-      const a = nodePositions[link.source], b = nodePositions[link.target];
-      if (a && b) linkPos.push(a.x, a.y, a.z, b.x, b.y, b.z);
-    });
-    const linkGeo = new THREE.BufferGeometry();
-    linkGeo.setAttribute('position', new THREE.Float32BufferAttribute(linkPos, 3));
-    linkLines = new THREE.LineSegments(linkGeo, new THREE.LineBasicMaterial({ color: 0x4bdf9a, transparent: true, opacity: .1, blending: THREE.AdditiveBlending, depthWrite: false }));
-
-    haloWorld = buildHaloWorld();
     // Stars, links, dust and arc names all ride the spinner with the terrain.
-    const spinner = haloWorld.userData.spinner;
-    const dust = buildDust(data, arcs, colorFor);
-    if (dust) spinner.add(dust);
+    dust = buildDust(data, arcs, isLive ? prevArcs : null, colorFor);
+    if (dust) { spinner.add(dust); dataObjects.push(dust); }
     for (const [group, arc] of arcs) {
       if (arc.span * RING_R < .9) continue;               // too narrow to carry a name
       const label = arcLabel(group, `${arc.notes} notes${arc.other ? ` · ${arc.other.toLocaleString()} files` : ''}`, colorFor(group));
       label.position.copy(ringPoint(arc.start + arc.span / 2, RING_BAND / 2 + .2, RING_R - .32));
       spinner.add(label);
+      dataObjects.push(label);
     }
-    spinner.add(linkLines, points);
-    galaxy.add(starfield(), haloWorld);
-    galaxy.rotation.x = -.08;
-    scene.add(galaxy);
-    raycaster = new THREE.Raycaster();
-    raycaster.params.Points.threshold = .13;
+    linkLines = buildSurfaceLinks(data);
+    if (linkLines) { spinner.add(linkLines); dataObjects.push(linkLines); }
+    spinner.add(points);
+    dataObjects.push(points);
 
+    morphStart = isLive ? t : -100;
+    const m = isLive ? 0 : 1;
+    mats.beacon.uniforms.uMorph.value = m;
+    mats.dust.uniforms.uMorph.value = m;
+    mats.links.uniforms.uOpacity.value = LINK_OPACITY * m;
+
+    liveSignature = graphSignature(data);
+    placeObsidianMarker();
+    renderHud();
+    renderLegend(data, colorFor);
+    closeDrilldown();
+  }
+
+  /* A content-only change (same notes, same links, same files): keep the
+     layout, refresh the notes' text and flash the stars that were saved. */
+  function patchGraph(data, changes) {
+    graphData = data;
+    const births = points && points.geometry.getAttribute('aBirth');
+    if (births) {
+      const t = now();
+      const byPath = new Map(data.nodes.map((n) => [n.path, n.id]));
+      for (const c of changes) {
+        const id = byPath.get(c.path);
+        if (id != null && c.type !== 'unlink') births.setX(id, t);
+      }
+      births.needsUpdate = true;
+    }
+    if (activeNode) activeNode = data.nodes.find((n) => n.path === activeNode.path) || null;
+    renderHud();
+  }
+
+  function renderLegend(data, colorFor) {
+    const legend = document.getElementById('galaxyLegend');
+    if (!legend) return;
     const counts = data.groupCounts || data.nodes.reduce((acc, node) => {
       acc[node.group] = (acc[node.group] || 0) + 1;
       return acc;
     }, {});
-    const otherCount = Object.values(data.otherFiles || {}).reduce((sum, n) => sum + n, 0);
-    document.getElementById('galaxyMeta').textContent = `${data.noteCount.toLocaleString()} notes on the ring`
-      + (otherCount ? `  ·  ${otherCount.toLocaleString()} more files as dust` : '')
-      + `  ·  ${data.links.length.toLocaleString()} connections  ·  ${data.publicSnapshot ? 'public snapshot · private text stays local' : 'live vault'}`;
-    liveSignature = graphSignature(data);
-    document.getElementById('galaxyLegend').innerHTML = '<button class="legendItem legendFolders" data-folders="1"><i style="--c:#ffc42e"></i>Folders</button>' + data.groups.map((g, i) => `<button class="legendItem" data-group="${escapeHtml(g)}"><i style="--c:${cssHex(COLORS[i % COLORS.length])}"></i>${escapeHtml(g)} <b>${counts[g] || 0}</b></button>`).join('');
-    closeDrilldown();
+    const other = data.otherFiles || {};
+    // An area with nothing in it has no business on the legend; an area of
+    // only files (scraped manuals, a Desktop mirror) shows its file count.
+    const chips = data.groups.filter((g) => (counts[g] || 0) > 0 || (other[g] || 0) > 0).map((g) => {
+      const n = counts[g] || 0, f = other[g] || 0;
+      const tip = `${n.toLocaleString()} notes${f ? ` · ${f.toLocaleString()} other files` : ''}`;
+      return `<button class="legendItem" data-group="${escapeHtml(g)}" title="${escapeHtml(tip)}"><i style="--c:${cssHex(colorFor(g))}"></i>${escapeHtml(g)} <b>${n ? n.toLocaleString() : `${shortCount(f)}<small> files</small>`}</b></button>`;
+    });
+    legend.innerHTML = '<button class="legendItem legendFolders" data-folders="1"><i style="--c:#ffc42e"></i>Folders</button>' + chips.join('');
+  }
+
+  function zoomToGroup(group) {
+    if (graphData && graphData.nodes.some((n) => n.group === group)) { zoomToTopic(group); return; }
+    const arc = lastArcs && lastArcs.get(group);
+    if (!arc) return;
+    setView('galaxy');
+    const frame = ringFraming(ringPoint(arc.start + arc.span / 2, 0, RING_R - .1), Math.min(HOME_DIST - .8, 2.4 + arc.span * RING_R * .3));
+    if (frame) focusOn(frame.world, frame.offset);
+    showToast(`${group} · ${arc.other.toLocaleString()} files as dust`, 'save');
+  }
+
+  /* ---- HUD: live state, counts, the note open in Obsidian, and a short line
+     for each change that just landed ---- */
+  const toast = { text: '', kind: '', timer: 0, at: 0 };
+  function showToast(text, kind = 'save') {
+    toast.text = text; toast.kind = kind; toast.at = Date.now();
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { toast.text = ''; renderHud(); }, 5200);
+    renderHud();
+  }
+  function shortCount(n) {
+    return n >= 10000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+  }
+  function ago(when) {
+    const t = typeof when === 'number' ? when : Date.parse(when || '');
+    if (!Number.isFinite(t)) return '';
+    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 5) return 'just now';
+    if (s < 60) return `${s}s ago`;
+    const m = Math.round(s / 60);
+    if (m < 60) return `${m}m ago`;
+    const h = Math.round(m / 60);
+    if (h < 48) return `${h}h ago`;
+    return `${Math.round(h / 24)}d ago`;
+  }
+  const MODE_LABEL = {
+    push: 'Live', poll: 'Sync · every 60 s', reconnecting: 'Reconnecting', snapshot: 'Public snapshot',
+    offline: 'Core offline', starting: 'Linking',
+  };
+  function renderHud() {
+    const meta = document.getElementById('galaxyMeta');
+    if (!meta || !graphData) return;
+    const data = graphData;
+    const files = Object.values(data.otherFiles || {}).reduce((sum, n) => sum + n, 0);
+    const mode = data.publicSnapshot ? 'snapshot' : live.mode;
+    const when = data.publicSnapshot
+      ? 'private text stays local'
+      : live.lastChangeAt ? `last save ${ago(live.lastChangeAt)}`
+        : data.generatedAt ? `indexed ${ago(data.generatedAt)}` : '';
+    const focus = live.focus && live.focus.active ? String(live.focus.active) : '';
+    const focusNode = focus && data.nodes.find((n) => n.path === focus);
+    const focusName = focusNode ? focusNode.label : focus.split('/').pop().replace(/\.md$/i, '');
+    meta.dataset.mode = mode;
+    meta.innerHTML = `<div class="gmRow"><span class="gmLive"><i></i>${escapeHtml(MODE_LABEL[mode] || 'Live')}</span>${when ? `<span class="gmWhen">${escapeHtml(when)}</span>` : ''}</div>`
+      + `<div class="gmCounts">${(data.noteCount ?? data.nodes.length).toLocaleString()} notes · ${files.toLocaleString()} files · ${data.links.length.toLocaleString()} links</div>`
+      + (focus ? `<button class="gmFocus" type="button" data-path="${escapeHtml(focus)}" title="Show this note on the ring"><b>Obsidian</b>${escapeHtml(focusName)}</button>` : '')
+      + (toast.text ? `<div class="gmToast ${escapeHtml(toast.kind)}">${escapeHtml(toast.text)}</div>` : '');
+  }
+
+  function placeObsidianMarker() {
+    if (!focusMarker) return;
+    const path = live.focus && live.focus.active;
+    const node = path && graphData && graphData.nodes.find((n) => n.path === path);
+    const p = node && nodePositions[node.id];
+    focusMarker.visible = !!p;
+    if (p) focusMarker.position.copy(p);
   }
 
   function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])); }
@@ -1272,7 +2017,9 @@
     handleDrilldownClick, openFolder, resolveFolderZoom, loadFolderTree,
     // The Halo layout (tests/halo-ring.test.mjs).
     buildGalaxy, ringArcs, flyToNode, goHome, pollLiveVault: () => pollLiveVault(),
-    ring: () => ({ galaxy, points, haloWorld, nodePositions, focusAnchor, targetCamera, targetLook, RING_R, RING_BAND }),
+    ring: () => ({ galaxy, points, haloWorld, nodePositions, focusAnchor, targetCamera, targetLook, RING_R, RING_BAND, focusMarker, linkLines }),
+    // The live push channel (tests/galaxy-live-sync.test.mjs).
+    liveLoop: () => liveLoop(), liveState: () => live, hud: () => ({ toast: toast.text }),
   };
 
   window.cortanaOpenFolder = (relPath) => openFolder(relPath);
@@ -1404,51 +2151,314 @@
     const res = await fetch('/api/graph?refresh=1');
     if (!res.ok) throw new Error('Galaxy refresh failed');
     const data = await res.json();
-    buildGalaxy(data);
-    // buildGalaxy hands back a hidden group, so a Core-view refresh is silent —
-    // the new star is there waiting whenever Chief opens the Galaxy himself.
+    if (!Array.isArray(data.nodes) || !data.nodes.length) throw new Error('Galaxy refresh failed');
+    // A plain refresh (the core just reconnected) is a live update like any
+    // other: it waits out an open outline and never yanks the camera.
+    if (!flyPath) { applyLiveGraph(data); return; }
+    buildGalaxy(data, { changes: [{ path: flyPath, type: 'add' }] });
+    noteGraphVersion(data);
+    // buildGalaxy leaves a hidden ring hidden, so a Core-view capture is
+    // silent — the new star is there waiting whenever Chief opens the Galaxy.
     if (!autoFocusAllowed()) return;
     setView('galaxy');
     const node = data.nodes.find((n) => n.path === flyPath);
     if (node) setTimeout(() => flyToNode(node, true), 180);
   }
-  window.cortanaRefreshGalaxy = () => refreshGalaxy();
+  window.cortanaRefreshGalaxy = () => refreshGalaxy().catch(() => {});
 
-  /* Live vault. While the private core is connected, re-read the graph every
-     minute and rebuild the ring only when the set of notes or files actually
-     changed — a note written in Obsidian lands on the ring without a reload.
-     Never while Chief is zoomed in, browsing a folder or reading an outline,
-     and never in snapshot mode (an /api/ call there can raise the login gate). */
+  /* ---- Live vault ----
+     While the private core is connected, a long-poll to /api/vault/wait
+     answers the moment anything in the vault changes on disk (an Obsidian
+     save, a sync landing, a lane writing a note) or the note open in Obsidian
+     switches. The ring then fetches the new graph and rebuilds only its vault
+     layer. A core without that route falls back to re-reading the graph once
+     a minute. Nothing here runs in snapshot mode: an /api/ call there can
+     raise the login gate. The long-poll is never aborted from this side — the
+     CORE LINK shim reads any network error as the core going down. */
+  const live = {
+    mode: 'starting', version: null, boot: null, focusSeq: -1,
+    graphVersion: null, graphBoot: null,
+    noteCount: null, fileCount: null, lastChangeAt: null, lastSyncAt: null, watching: null,
+    focus: null, recent: [], lastEvent: null,
+    running: false, errors: 0, pendingGraph: null, pendingChanges: [], graphTimer: 0, lastGraphAt: 0, lastPushProbe: 0,
+  };
   let liveSignature = '';
   function graphSignature(data) {
     const paths = (data.nodes || []).map((n) => n.path).join('\n');
+    const links = (data.links || []).map((l) => `${l.source}:${l.target}`).join(',');
     const other = Object.entries(data.otherFiles || {}).sort().map(([g, n]) => `${g}=${n}`).join(',');
-    return `${(data.nodes || []).length}|${(data.links || []).length}|${hash(paths)}|${hash(other)}`;
+    return `${(data.nodes || []).length}|${hash(paths)}|${hash(links)}|${hash(other)}`;
   }
+  function noteGraphVersion(data) {
+    if (data && data.version != null) { live.graphVersion = data.version; live.graphBoot = data.boot || null; }
+  }
+  const liveAllowed = () => window.CORTANA_STATIC_MODE !== true;
+  const liveBusy = () => dragging || !!drilldownState || !!folderState;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  function waitVisible() {
+    return new Promise((resolve) => {
+      if (!document.hidden) { resolve(); return; }
+      const onChange = () => {
+        if (document.hidden) return;
+        document.removeEventListener('visibilitychange', onChange);
+        resolve();
+      };
+      document.addEventListener('visibilitychange', onChange);
+    });
+  }
+
+  // window.cortanaLiveVault + a cortana:vault-sync event: the Core view's
+  // live panel reads the same state the Galaxy HUD shows.
+  // Newest notes first, for the Core view's live cards. A change seen on the
+  // push channel counts at once, before the graph refetch carries its new
+  // modified time; a deleted note drops out.
+  function latestNotes(limit) {
+    if (!graphData || !Array.isArray(graphData.nodes)) return [];
+    const seen = new Map();
+    for (const ch of live.recent) if (ch && ch.path && !seen.has(ch.path)) seen.set(ch.path, ch);
+    const rows = [];
+    for (const node of graphData.nodes) {
+      if (!node || !node.path || node.redacted) continue;
+      const ch = seen.get(node.path);
+      if (ch && ch.type === 'unlink') continue;
+      const at = Math.max(Date.parse(node.modified || '') || 0, ch ? Date.parse(ch.at || '') || 0 : 0);
+      if (at) rows.push({ node, at, change: ch ? ch.type : null });
+    }
+    rows.sort((a, b) => b.at - a.at);
+    return rows.slice(0, limit).map(({ node, at, change }) => ({
+      path: node.path,
+      label: node.label || node.path.split('/').pop().replace(/\.md$/i, ''),
+      group: node.group || '',
+      modified: new Date(at).toISOString(),
+      change,
+      excerpt: String(node.excerpt || '').slice(0, 240),
+    }));
+  }
+
+  function publishLive() {
+    const state = {
+      mode: graphData && graphData.publicSnapshot ? 'snapshot' : live.mode,
+      version: live.version,
+      noteCount: live.noteCount ?? (graphData ? graphData.noteCount ?? graphData.nodes.length : null),
+      fileCount: live.fileCount ?? (graphData ? graphData.fileCount ?? null : null),
+      lastChangeAt: live.lastChangeAt,
+      lastSyncAt: live.lastSyncAt ? new Date(live.lastSyncAt).toISOString() : null,
+      watching: live.watching,
+      focus: live.focus,
+      recent: live.recent.slice(0, 8),
+      latest: latestNotes(6),
+      lastEvent: live.lastEvent,
+    };
+    window.cortanaLiveVault = state;
+    renderHud();
+    if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      try { window.dispatchEvent(new CustomEvent('cortana:vault-sync', { detail: state })); } catch (_) {}
+    }
+    return state;
+  }
+
+  function onLiveSnapshot(snap) {
+    live.version = snap.version;
+    live.boot = snap.boot || null;
+    if (typeof snap.focusSeq === 'number') live.focusSeq = snap.focusSeq;
+    if (snap.noteCount != null) live.noteCount = snap.noteCount;
+    if (snap.fileCount != null) live.fileCount = snap.fileCount;
+    if (snap.lastChangeAt) live.lastChangeAt = snap.lastChangeAt;
+    if (snap.watching != null) live.watching = snap.watching;
+    live.lastSyncAt = Date.now();
+    if (Array.isArray(snap.changes) && snap.changes.length) {
+      live.pendingChanges.push(...snap.changes);
+      if (live.pendingChanges.length > 300) live.pendingChanges.splice(0, live.pendingChanges.length - 300);
+      live.recent = [...snap.changes.slice().reverse(), ...live.recent].slice(0, 12);
+    }
+    const focus = snap.focus && snap.focus.active ? snap.focus : null;
+    const moved = (focus && focus.active) !== (live.focus && live.focus.active);
+    live.focus = focus;
+    if (moved) placeObsidianMarker();
+    if (live.graphVersion !== live.version || live.graphBoot !== live.boot) scheduleGraphFetch();
+    publishLive();
+  }
+
+  function scheduleGraphFetch() {
+    if (live.graphTimer) return;
+    // Quick to react, but never more than one graph read per two seconds:
+    // a sync storm lands as one rebuild, inside the core's rate limit.
+    const wait = Math.max(350, 2000 - (Date.now() - live.lastGraphAt));
+    live.graphTimer = setTimeout(fetchLiveGraph, wait);
+  }
+
+  async function fetchLiveGraph() {
+    live.graphTimer = 0;
+    if (!liveAllowed()) return;
+    live.lastGraphAt = Date.now();
+    try {
+      const since = live.graphVersion != null && live.graphBoot
+        ? `?since=${live.graphVersion}&boot=${encodeURIComponent(live.graphBoot)}` : '';
+      const res = await fetch(`/api/graph${since}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.unchanged) { noteGraphVersion(data); return; }
+      if (data.publicSnapshot || !Array.isArray(data.nodes) || !data.nodes.length) return;
+      applyLiveGraph(data);
+      // The vault moved on while this graph was in flight.
+      if (data.version != null && live.version != null && (data.version !== live.version || (data.boot || null) !== live.boot)) scheduleGraphFetch();
+    } catch (_) { /* the next push retries */ }
+  }
+
+  function applyLiveGraph(data) {
+    const changes = live.pendingChanges.splice(0);
+    if (graphData && !graphData.publicSnapshot && points && graphSignature(data) === liveSignature) {
+      patchGraph(data, changes);
+      noteGraphVersion(data);
+      announceChanges(changes, null, data);
+      return;
+    }
+    // A rebuild renumbers the stars, so it waits while an outline or folder
+    // list (which point at stars by number) is open, or while Chief drags.
+    if (liveBusy()) {
+      live.pendingGraph = data;
+      live.pendingChanges.unshift(...changes);
+      return;
+    }
+    live.pendingGraph = null;
+    const prevData = graphData;
+    const prevActive = activeNode && activeNode.path;
+    const wasVisible = !!(galaxy && galaxy.visible);
+    buildGalaxy(data, { changes });
+    if (galaxy) galaxy.visible = wasVisible || !!window.cortanaGalaxyActive;
+    noteGraphVersion(data);
+    if (prevActive) reanchor(prevActive);
+    announceChanges(changes, prevData, data);
+  }
+
+  // Keep a zoomed-in star framed after the layout moves underneath it.
+  function reanchor(path) {
+    const node = graphData.nodes.find((n) => n.path === path);
+    activeNode = node || null;
+    if (!node || !focusAnchor) return;
+    const frame = ringFraming(nodePositions[node.id], 2.6);
+    if (frame) { focusAnchor.look.copy(frame.world); applyFraming(); }
+  }
+
+  function announceChanges(changes, prevData, data) {
+    const notesNow = new Set(data.nodes.map((n) => n.path));
+    let added = [], removed = [];
+    if (prevData && !prevData.publicSnapshot) {
+      const before = new Set(prevData.nodes.map((n) => n.path));
+      added = data.nodes.filter((n) => !before.has(n.path));
+      removed = prevData.nodes.filter((n) => !notesNow.has(n.path));
+    }
+    const fresh = new Set(added.map((n) => n.path));
+    const saved = new Set();
+    let files = 0;
+    for (const c of changes) {
+      if (!c || !c.path) continue;
+      if (/\.md$/i.test(c.path)) {
+        if (c.type !== 'unlink' && notesNow.has(c.path) && !fresh.has(c.path)) saved.add(c.path);
+      } else files++;
+    }
+    const label = (p) => {
+      const n = data.nodes.find((x) => x.path === p);
+      return n ? n.label : String(p).split('/').pop().replace(/\.md$/i, '');
+    };
+    const total = added.length + removed.length + saved.size;
+    let text = '';
+    if (total === 1) {
+      text = added.length ? `+ New note · ${added[0].label}`
+        : removed.length ? `− Removed · ${removed[0].label}`
+          : `✎ Saved · ${label([...saved][0])}`;
+    } else if (total > 1) {
+      text = [added.length && `+${added.length} new`, saved.size && `${saved.size} saved`, removed.length && `−${removed.length} removed`]
+        .filter(Boolean).join(' · ') + ' · synced';
+    } else if (files) {
+      text = `${files} vault file${files === 1 ? '' : 's'} synced`;
+    }
+    if (!text) return;
+    live.lastEvent = { text, at: new Date().toISOString() };
+    showToast(text, added.length ? 'add' : removed.length ? 'remove' : 'save');
+    publishLive();
+  }
+
+  async function liveLoop() {
+    if (live.running) return;
+    live.running = true;
+    try {
+      while (liveAllowed()) {
+        if (document.hidden) { await waitVisible(); continue; }
+        const started = Date.now();
+        let snap = null;
+        try {
+          const since = live.version == null ? -1 : live.version;
+          const res = await fetch(`/api/vault/wait?since=${since}&boot=${encodeURIComponent(live.boot || '')}&focus=${live.focusSeq}`);
+          if (!res.ok) {
+            // An older core with no push route: fall back to the minute poll.
+            if ([404, 405, 501, 503].includes(res.status)) { live.mode = 'poll'; publishLive(); break; }
+            throw new Error(`vault wait ${res.status}`);
+          }
+          snap = await res.json();
+          if (!snap || typeof snap.version !== 'number') { live.mode = 'poll'; publishLive(); break; }
+        } catch (_) {
+          if (!liveAllowed()) break;
+          live.errors++;
+          live.mode = 'reconnecting';
+          publishLive();
+          await sleep(Math.min(30000, 1500 * 2 ** Math.min(5, live.errors - 1)));
+          continue;
+        }
+        live.errors = 0;
+        live.mode = 'push';
+        onLiveSnapshot(snap);
+        const spent = Date.now() - started;
+        if (spent < 1200) await sleep(1200 - spent);
+      }
+    } finally {
+      live.running = false;
+      if (!liveAllowed()) { live.mode = 'offline'; publishLive(); }
+    }
+  }
+
+  function startLiveSync() {
+    if (!liveAllowed()) {
+      live.mode = graphData && graphData.publicSnapshot ? 'snapshot' : 'offline';
+      publishLive();
+      return;
+    }
+    if (live.mode === 'poll') { publishLive(); return; }
+    liveLoop();
+  }
+
+  /* The fallback: re-read the graph once a minute and rebuild only when the
+     set of notes, links or files actually changed. Never while Chief is
+     zoomed in, browsing a folder or reading an outline, and never in snapshot
+     mode (an /api/ call there can raise the login gate). */
   const LIVE_POLL_MS = 60 * 1000;
   async function pollLiveVault() {
     if (window.CORTANA_STATIC_MODE === true || document.hidden || !galaxy) return;
+    if (live.mode === 'push') return;                   // the push channel already keeps the ring current
     if (focusAnchor || dragging || drilldownState || folderState) return;
     try {
-      const res = await fetch('/api/graph');
+      const since = live.graphVersion != null && live.graphBoot
+        ? `?since=${live.graphVersion}&boot=${encodeURIComponent(live.graphBoot)}` : '';
+      const res = await fetch(`/api/graph${since}`);
       if (!res.ok) return;
       const data = await res.json();
-      if (data.publicSnapshot || !Array.isArray(data.nodes) || !data.nodes.length) return;
-      if (graphSignature(data) === liveSignature) return;
-      const wasVisible = galaxy.visible;
-      const rotation = galaxy.rotation.clone();
-      const spin = haloWorld && haloWorld.userData.spinner ? haloWorld.userData.spinner.rotation.y : 0;
-      buildGalaxy(data);
-      galaxy.rotation.copy(rotation);
-      if (haloWorld && haloWorld.userData.spinner) haloWorld.userData.spinner.rotation.y = spin;
-      galaxy.visible = wasVisible;
+      if (data.unchanged || data.publicSnapshot || !Array.isArray(data.nodes) || !data.nodes.length) return;
+      if (graphSignature(data) !== liveSignature) buildGalaxy(data);
+      noteGraphVersion(data);
     } catch (_) { /* the next tick tries again */ }
+    // A core restarted with the push route gets picked up within minutes.
+    if (live.mode === 'poll' && Date.now() - live.lastPushProbe > 5 * 60 * 1000) {
+      live.lastPushProbe = Date.now();
+      live.mode = 'starting';
+      liveLoop();
+    }
   }
   setInterval(pollLiveVault, LIVE_POLL_MS);
 
   function bindControls() {
+    window.addEventListener('resize', updateHomeFrame);
     window.addEventListener('mousemove', (e) => {
-      if (!window.cortanaGalaxyActive) return;
+      if (!window.cortanaGalaxyActive || !galaxy) return;
       if (dragging) {
         galaxy.rotation.y = rotationStart.y + (e.clientX - dragStart.x) * .004;
         galaxy.rotation.x = Math.max(-.7, Math.min(.7, rotationStart.x + (e.clientY - dragStart.y) * .003));
@@ -1464,7 +2474,7 @@
       } else if (!overUI(e)) { nodeTip.style.display = 'none'; document.body.style.cursor = ''; }
     });
     window.addEventListener('mousedown', (e) => {
-      if (!window.cortanaGalaxyActive || overUI(e)) return;
+      if (!window.cortanaGalaxyActive || !galaxy || overUI(e)) return;
       dragging = true; dragStart = { x: e.clientX, y: e.clientY }; rotationStart = { x: galaxy.rotation.x, y: galaxy.rotation.y };
     });
     window.addEventListener('mouseup', (e) => {
@@ -1487,25 +2497,116 @@
       document.getElementById('sourceCard').classList.remove('open');
       closeDrilldown();
     });
+
+    // Phones and tablets: one finger orbits, two fingers pinch to travel. A
+    // tap still arrives as a click, so selecting a star works as before.
+    let touch = null;
+    const span = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+    window.addEventListener('touchstart', (e) => {
+      if (!window.cortanaGalaxyActive || !galaxy || overUI(e)) { touch = null; return; }
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        touch = { mode: 'orbit', x: t.clientX, y: t.clientY, rx: galaxy.rotation.x, ry: galaxy.rotation.y, moved: false };
+      } else if (e.touches.length === 2) {
+        touch = { mode: 'pinch', d: span(e.touches[0], e.touches[1]), dist: zoomDist };
+      }
+    }, { passive: true });
+    window.addEventListener('touchmove', (e) => {
+      if (!touch || !galaxy) return;
+      if (e.touches.length === 2) {
+        const d = span(e.touches[0], e.touches[1]);
+        if (touch.mode !== 'pinch') touch = { mode: 'pinch', d, dist: zoomDist };
+        zoomDist = clampDist(touch.dist * touch.d / d);
+        applyFraming();
+        lastInteraction = Date.now();
+        return;
+      }
+      if (touch.mode !== 'orbit' || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dx = t.clientX - touch.x, dy = t.clientY - touch.y;
+      if (!touch.moved && Math.hypot(dx, dy) < 6) return;
+      touch.moved = true;
+      dragging = true;
+      galaxy.rotation.y = touch.ry + dx * .005;
+      galaxy.rotation.x = Math.max(-.7, Math.min(.7, touch.rx + dy * .004));
+      lastInteraction = Date.now();
+    }, { passive: true });
+    const endTouch = (e) => {
+      if (!touch || e.touches.length) return;
+      if (touch.moved) dragging = false;
+      touch = null;
+    };
+    window.addEventListener('touchend', endTouch, { passive: true });
+    window.addEventListener('touchcancel', endTouch, { passive: true });
   }
 
+  let _inv = null;              // allocated on the first frame (the folder test's THREE stub has no Matrix4)
+  let _sun = null;
+  const bootAt = Date.now();
+  let sourceCardEl = null;
   window.cortanaGalaxyTick = () => {
-    if (!galaxy || !window.cortanaGalaxyActive) return;
+    if (!galaxy) return;
+    // The surface bake waits for the WebGL renderer, and for the Galaxy to be
+    // wanted (or a couple of seconds of calm after boot), never mid-greeting.
+    if (!haloMaps && !bakeFailed && typeof renderer !== 'undefined' && renderer
+      && (window.cortanaGalaxyActive || Date.now() - bootAt > 2500)) bakeHaloMaps();
+    // A live change that had to wait for Chief to close an outline lands now.
+    if (live.pendingGraph && !liveBusy()) applyLiveGraph(live.pendingGraph);
+    if (!window.cortanaGalaxyActive) return;
+    const spinner = haloWorld && haloWorld.userData.spinner;
     // The ring turns with the vault on it; it holds still while Chief is
     // zoomed in or dragging, so a framed star never drifts out of shot.
-    if (haloWorld && haloWorld.userData.spinner && !focusAnchor && !dragging) haloWorld.userData.spinner.rotation.y += .0006;
+    if (spinner && !focusAnchor && !dragging) spinner.rotation.y += .0006;
     const idleFor = Date.now() - lastInteraction;
     if (!dragging && idleFor > 3500) galaxy.rotation.y += .00034;
     // Idle breathing only belongs to the home frame — once Thomas has zoomed
     // into something, the camera stays where he parked it.
     if (!dragging && idleFor > 9500 && !focusAnchor) {
       const t = Date.now() * .0001;
-      targetCamera.set(Math.sin(t) * .72, .25 + Math.sin(t * 1.7) * .24, zoomDist - .3 + Math.cos(t * .82) * .7);
-      targetLook.set(Math.sin(t * .7) * .2, Math.cos(t * .9) * .12, 0);
+      targetCamera.set(HOME_LOOK.x + Math.sin(t) * .72, .25 + Math.sin(t * 1.7) * .24, zoomDist - .3 + Math.cos(t * .82) * .7);
+      targetLook.set(HOME_LOOK.x + Math.sin(t * .7) * .2, Math.cos(t * .9) * .12, 0);
     }
     camera.position.lerp(targetCamera, .045);
     lookTarget.lerp(targetLook, .055);
     camera.lookAt(lookTarget);
+
+    // Feed the shaders: the sun and the camera in the spinner's own frame
+    // (where the terrain's shadows are computed), the clock, the morph.
+    if (spinner) {
+      if (!_inv) { _inv = new THREE.Matrix4(); _sun = new THREE.Vector3(); }
+      galaxy.updateMatrixWorld(true);
+      _inv.copy(spinner.matrixWorld).invert();
+      _sun.copy(SUN_RING).transformDirection(haloWorld.matrixWorld);
+      ringUniforms.uSunObj.value.copy(_sun).transformDirection(_inv);
+      ringUniforms.uCamObj.value.copy(camera.position).applyMatrix4(_inv);
+    }
+    const clock = now();
+    ringUniforms.uTime.value = clock;
+    if (mats.beacon) {
+      const raw = Math.max(0, Math.min(1, (clock - morphStart) / MORPH_S));
+      const m = 1 - Math.pow(1 - raw, 3);
+      mats.beacon.uniforms.uMorph.value = m;
+      mats.dust.uniforms.uMorph.value = m;
+      mats.links.uniforms.uOpacity.value = LINK_OPACITY * m;
+      if (typeof renderer !== 'undefined' && renderer && renderer.getPixelRatio) {
+        const pr = renderer.getPixelRatio();
+        const scale = (window.innerHeight || 800) * .5 * pr;
+        mats.beacon.uniforms.uScale.value = scale;
+        mats.dust.uniforms.uScale.value = scale;
+        mats.beacon.uniforms.uMaxPx.value = 72 * pr;
+        mats.dust.uniforms.uMaxPx.value = 6 * pr;
+      }
+    }
+    // Links of the star under the pointer, or of the one whose note is open.
+    if (!sourceCardEl) sourceCardEl = document.getElementById('sourceCard');
+    const cardOpen = !!(sourceCardEl && sourceCardEl.classList.contains('open'));
+    showFocusLinks(hovered ? hovered.id : activeNode && cardOpen ? activeNode.id : -1);
+    if (focusMarker && focusMarker.visible) {
+      const s = .27 + .05 * Math.sin(clock * 2.6);
+      focusMarker.scale.set(s, s, 1);
+      focusMarker.material.opacity = .62 + .3 * Math.sin(clock * 2.6);
+    }
+
     if (galaxyBackdrop) {
       const distance = camera.position.distanceTo(lookTarget);
       const depth = Math.max(0, Math.min(1, (distance - 3.2) / 13.8));
@@ -1524,43 +2625,61 @@
   async function init() {
     buildChrome();
     bindControls();
+    updateHomeFrame();
     window.cortanaGalaxyActive = true;
     document.body.classList.add('galaxy-view');
     if (orbCore) orbCore.visible = false;
     if (orbAtmo) orbAtmo.visible = false;
     if (vaultGraph) vaultGraph.visible = false;
-    try {
-      // Boot is never held hostage by the network. /api/graph routes through
-      // the CORE LINK shim, which can stall on a half-dead tunnel; past this
-      // budget we boot on the shipped snapshot instead of waiting forever.
-      const res = await Promise.race([
-        fetch('/api/graph'),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Graph timed out')), 8000)),
-      ]);
+    const saved = localStorage.getItem('cortana-view');
+    const hour = new Date().getHours();
+    const dayPart = hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
+    const greet = (text) => { if (!booted) { booted = true; addMsg(text, 'cortana'); } };
+    const usable = (d) => !!d && Array.isArray(d.nodes) && d.nodes.length > 0;
+    // Boot is never held hostage by the network. /api/graph routes through
+    // the CORE LINK shim, which can stall on a half-dead tunnel; past this
+    // budget the ring comes up on the shipped snapshot — and the live graph
+    // still replaces it the moment it lands, rather than being thrown away.
+    const graphFetch = fetch('/api/graph').then((res) => {
       if (!res.ok) throw new Error('Graph unavailable');
-      const data = await res.json();
-      buildGalaxy(data);
-      primeFolderIndex();
+      return res.json();
+    });
+    let first = null, failed = false;
+    try {
+      first = await Promise.race([graphFetch, sleep(8000).then(() => null)]);
+    } catch (_) { failed = true; }
+    if (usable(first)) {
+      buildGalaxy(first);
+      noteGraphVersion(first);
       // Core is the hologram front door on Pages; Galaxy stays one tap away.
-      const saved = localStorage.getItem('cortana-view');
       setView(saved === 'galaxy' ? 'galaxy' : 'core', false);
       window.cortanaGalaxyReady = true;
-      if (!booted) {
-        booted = true;
-        addMsg(`Good ${new Date().getHours() < 12 ? 'morning' : new Date().getHours() < 18 ? 'afternoon' : 'evening'}, Chief. ${data.noteCount} notes indexed. Cortana is online and ready for the mission.`, 'cortana');
-      }
-    } catch (err) {
-      // Live core unreachable — render the Galaxy from the deployed snapshot so
-      // the toggle still works, and honour the saved view exactly as above.
+      const count = (first.noteCount ?? first.nodes.length).toLocaleString();
+      greet(first.publicSnapshot
+        ? `Good ${dayPart}, Chief. ${count} notes on the public snapshot; link the private core for the live vault.`
+        : `Good ${dayPart}, Chief. ${count} notes indexed and syncing live. Cortana is online and ready for the mission.`);
+    } else {
       const built = ensureGalaxyBuilt();
-      const saved = localStorage.getItem('cortana-view');
       setView(saved === 'galaxy' && built ? 'galaxy' : 'core', false);
       window.cortanaGalaxyReady = true;
       if (!built) document.getElementById('galaxyMeta').textContent = 'Galaxy offline · core systems remain available';
-      addMsg(built
-        ? 'Core systems online, Chief. Live core is out of reach, so the Galaxy is running on the deployed snapshot.'
-        : 'Core systems online, Chief. The galaxy is being temperamental; how very celestial of it.', 'cortana');
+      if (!failed && liveAllowed()) {
+        // Connected, just slow: say so, and switch over when it arrives.
+        greet('Core systems online, Chief. The live vault is still streaming in; the Galaxy switches over the moment it lands.');
+        graphFetch.then((data) => {
+          if (!usable(data) || data.publicSnapshot) return;
+          applyLiveGraph(data);
+          addMsg(`Live vault linked, Chief. ${(data.noteCount ?? data.nodes.length).toLocaleString()} notes on the ring.`, 'cortana');
+        }).catch(() => {});
+      } else {
+        greet(built
+          ? 'Core systems online, Chief. The Galaxy is running on the deployed snapshot until the private core links up.'
+          : 'Core systems online, Chief. The galaxy is being temperamental; how very celestial of it.');
+      }
     }
+    primeFolderIndex();
+    window.addEventListener('cortana:remote-connected', () => { live.mode = 'starting'; startLiveSync(); });
+    startLiveSync();
   }
 
   window.addEventListener('DOMContentLoaded', init);

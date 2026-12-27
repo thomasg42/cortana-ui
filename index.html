@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>C.O.R.T.A.N.A — FGA</title>
-<link rel="stylesheet" href="galaxy.css?v=20261227-color-key-v2" />
+<link rel="stylesheet" href="galaxy.css?v=20261227-dock-v3" />
 <style>
   :root {
     --arc: #35ff9d;
@@ -1268,7 +1268,7 @@ function lsGet(key, legacyKey) {
           coreLinkOnline();
           addMsg('Private core connected. Live voice, vault, memory, calendar, web, and tools are online.', 'system');
         } else {
-          addMsg('Private core is unreachable right now. Public display mode remains active — tap ⟳ Re-prompt (bottom left) to log in again.', 'system');
+          addMsg('Private core is unreachable right now. Public display mode remains active — tap ⟳ Re-prompt to log in again.', 'system');
         }
       } finally {
         coreButtonBusy = false;
@@ -3903,6 +3903,6 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 if (window.speechSynthesis) speechSynthesis.getVoices(); // warm voice list
 </script>
-<script src="galaxy.js?v=20261227-color-key-v2"></script>
+<script src="galaxy.js?v=20261227-dock-v3"></script>
 </body>
 </html>

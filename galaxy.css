@@ -705,6 +705,21 @@ body.galaxy-view #chiefPanel {
 @media (min-width: 1100px) {
   body.galaxy-view #authDock { left: auto !important; right: 14px !important; }
 }
+/* Phones held sideways and small tablets: the chat bar spans the whole bottom,
+   so the controls join the toolbar, in the gap between Core/Galaxy and Ops.
+   Every panel opens below that row. The device list opens under its button. */
+@media (min-width: 721px) and (max-width: 1099px) {
+  body.galaxy-view #authDock { top: 61px !important; bottom: auto !important; left: auto !important; right: 100px !important; }
+  body.galaxy-view #authDevicePanel {
+    top: 98px !important;
+    bottom: auto !important;
+    left: auto !important;
+    right: 16px !important;
+    box-sizing: border-box;
+    max-height: calc(100vh - 110px);
+    overflow-y: auto;
+  }
+}
 
 @media (max-width: 860px) {
   #dayRail { display: none; }

@@ -181,7 +181,9 @@
 
     const legend = document.createElement('div');
     legend.id = 'galaxyLegend';
+    legend.innerHTML = '<button type="button" class="legendToggle" aria-controls="legendChips"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 8l4-4 4 4"/></svg><span>Color key</span><b></b></button><div id="legendChips"></div>';
     document.body.appendChild(legend);
+    setLegendOpen(localStorage.getItem('cortana-legend') === 'open', false);
 
     const hint = document.createElement('div');
     hint.id = 'galaxyHint';
@@ -207,7 +209,8 @@
       if (activeNode && !activeNode.redacted && !contextFiles.includes(activeNode.path)) { contextFiles.push(activeNode.path); renderChips(); }
       source.classList.remove('open');
     });
-    document.getElementById('galaxyLegend').addEventListener('click', (e) => {
+    legend.addEventListener('click', (e) => {
+      if (e.target.closest('.legendToggle')) { setLegendOpen(!legend.classList.contains('open')); return; }
       if (e.target.closest('[data-folders]')) { openFolder(''); return; }
       const item = e.target.closest('[data-group]');
       if (item) zoomToGroup(item.dataset.group);
@@ -215,6 +218,20 @@
     renderDayRail();
     setInterval(renderDayRail, 60 * 1000);
     setInterval(renderHud, 10 * 1000);      // keeps "last save 2m ago" honest
+  }
+
+  /* The colour key folds down to one pill so it never owns the screen. Up
+     arrow opens every topic, down arrow puts them all away; the last choice
+     is remembered on this device. */
+  function setLegendOpen(open, persist = true) {
+    const legend = document.getElementById('galaxyLegend');
+    const toggle = legend && legend.querySelector('.legendToggle');
+    if (!toggle) return;
+    legend.classList.toggle('open', open);
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.setAttribute('aria-label', open ? 'Hide the color key' : 'Show the color key');
+    toggle.title = open ? 'Hide the color key' : 'Show the color key';
+    if (persist) localStorage.setItem('cortana-legend', open ? 'open' : 'closed');
   }
 
   function renderDayRail() {
@@ -1211,8 +1228,8 @@ void main() {
   }
 
   function renderLegend(data, colorFor) {
-    const legend = document.getElementById('galaxyLegend');
-    if (!legend) return;
+    const box = document.getElementById('legendChips');
+    if (!box) return;
     const counts = data.groupCounts || data.nodes.reduce((acc, node) => {
       acc[node.group] = (acc[node.group] || 0) + 1;
       return acc;
@@ -1225,7 +1242,8 @@ void main() {
       const tip = `${n.toLocaleString()} notes${f ? ` · ${f.toLocaleString()} other files` : ''}`;
       return `<button class="legendItem" data-group="${escapeHtml(g)}" title="${escapeHtml(tip)}"><i style="--c:${cssHex(colorFor(g))}"></i>${escapeHtml(g)} <b>${n ? n.toLocaleString() : `${shortCount(f)}<small> files</small>`}</b></button>`;
     });
-    legend.innerHTML = '<button class="legendItem legendFolders" data-folders="1"><i style="--c:#ffc42e"></i>Folders</button>' + chips.join('');
+    box.innerHTML = '<button class="legendItem legendFolders" data-folders="1"><i style="--c:#ffc42e"></i>Folders</button>' + chips.join('');
+    document.querySelector('.legendToggle b').textContent = chips.length;
   }
 
   function zoomToGroup(group) {
@@ -1916,7 +1934,7 @@ void main() {
   window.cortanaGalaxyInternals = {
     handleDrilldownClick, openFolder, resolveFolderZoom, loadFolderTree,
     // The Halo layout (tests/halo-ring.test.mjs).
-    buildGalaxy, ringArcs, splitClients, flyToNode, goHome, pollLiveVault: () => pollLiveVault(),
+    buildChrome, buildGalaxy, ringArcs, splitClients, flyToNode, goHome, pollLiveVault: () => pollLiveVault(),
     ring: () => ({ galaxy, points, haloWorld, nodePositions, focusAnchor, targetCamera, targetLook, RING_R, RING_BAND, focusMarker, linkLines }),
     // The live push channel (tests/galaxy-live-sync.test.mjs).
     liveLoop: () => liveLoop(), liveState: () => live, hud: () => ({ toast: toast.text }),

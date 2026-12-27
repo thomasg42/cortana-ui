@@ -253,18 +253,74 @@ body:has(#sourceCard.open) #galaxyMeta .gmToast { display: none; }
 
 #galaxyLegend {
   position: fixed;
-  z-index: 21;
+  /* Above the conversation (30), below the vault and system panels (35+): an
+     open key is never half hidden behind Cortana's last message. */
+  z-index: 32;
   left: 18px;
-  bottom: 142px;
+  top: 150px;
   width: min(58vw, 650px);
-  max-width: 650px;
   display: none;
-  flex-wrap: wrap;
-  gap: 5px 11px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
   pointer-events: none;
 }
+#legendChips {
+  display: none;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  box-sizing: border-box;
+  max-width: 100%;
+  /* Stops above the chat bar; the rest of the topics scroll. */
+  max-height: max(110px, calc(100vh - 315px));
+  max-height: max(110px, calc(100dvh - 315px));
+  padding: 10px;
+  border: 1px solid rgba(75, 255, 168, .2);
+  border-radius: 10px;
+  background: rgba(3, 11, 8, .92);
+  pointer-events: auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(75, 255, 168, .35) transparent;
+}
+#galaxyLegend.open #legendChips { display: flex; }
 
 body.galaxy-view #galaxyLegend { display: flex; }
+.legendToggle {
+  position: relative;
+  pointer-events: auto;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px 8px 11px;
+  border: 1px solid rgba(255, 196, 46, .42);
+  border-radius: 999px;
+  background: rgba(3, 11, 8, .78);
+  backdrop-filter: blur(8px);
+  color: #ffe9b0;
+  font: 600 10px/1.2 "SF Mono", Menlo, monospace;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+/* A 44px touch target around the slim pill. */
+.legendToggle::after { content: ""; position: absolute; inset: -7px 0; }
+.legendToggle:hover { border-color: rgba(255, 196, 46, .85); color: #fff6dd; }
+.legendToggle:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.legendToggle b { color: rgba(255, 255, 255, .58); font-weight: 600; }
+.legendToggle svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform .2s ease;
+}
+/* Closed points up (open me), open points down (put it away). */
+#galaxyLegend.open .legendToggle svg { transform: rotate(180deg); }
 .legendItem {
   pointer-events: auto;
   cursor: pointer;
@@ -313,15 +369,27 @@ body.galaxy-view #galaxyLegend { display: flex; }
     transform: none;
     width: var(--chat-lane);
   }
+  /* The arrow pill stays put at the bottom; the topics open upwards from it,
+     floating free over the ring. */
   body.galaxy-view #galaxyLegend {
+    z-index: 21;
     left: calc(var(--chat-lane) + 36px);
     right: calc(var(--chat-lane) + 36px);
-    bottom: 26px;
+    top: auto;
+    bottom: 28px;
     width: auto;
-    max-width: none;
+    flex-direction: column-reverse;
+    align-items: center;
+  }
+  body.galaxy-view #legendChips {
     justify-content: center;
-    align-content: flex-end;
     gap: 7px 9px;
+    max-height: calc(100vh - 250px);
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    pointer-events: none;
   }
   /* The hint drops below the legend so a third row of topics can never
      land on top of it. */
@@ -671,22 +739,15 @@ body.galaxy-view #chiefPanel {
   .gmLive { padding: 2px 8px 2px 6px; letter-spacing: .16em; }
   .gmToast { padding: 4px 8px; font-size: 9px; }
   body.galaxy-view header .sub { display: none; }
-  /* The chat always holds at least the boot greeting, so the topic legend
-     sits under the Master Chief banner instead of behind the conversation. */
-  #galaxyLegend {
-    left: 10px;
-    top: 268px;
-    bottom: auto;
-    width: calc(100vw - 20px);
-    max-height: 44px;
-    overflow: hidden;
-    gap: 3px 8px;
+  /* The colour key sits under the Master Chief banner. */
+  #galaxyLegend { left: 10px; top: 268px; width: calc(100vw - 20px); }
+  #legendChips {
+    max-height: max(110px, calc(100vh - 430px));
+    max-height: max(110px, calc(100dvh - 430px));
   }
   body.galaxy-view #galaxyLegend { display: flex !important; }
-  /* Keep the phone legend at its original density — the roomier desktop chip
-     would cost a visible row inside the 44px band. */
-  .legendItem { font-size: 6.5px; padding: 2px 7px 2px 4px; }
-  .legendItem i { width: 6px; height: 6px; margin-right: 5px; }
+  .legendItem { font-size: 9px; padding: 6px 9px 6px 6px; }
+  .legendItem i { width: 7px; height: 7px; margin-right: 5px; }
   body.galaxy-view #galaxyHint { display: none; }   /* desktop mouse instructions; touch needs none */
   /* The CORE LINK device controls used to sit on the chat input's left edge:
      on phones they become two small icons under the toolbar (both views). */
@@ -743,6 +804,7 @@ body.galaxy-view #chiefPanel {
     animation: none;
     transition: none;
   }
+  .legendToggle svg { transition: none; }
 }
 
 /* ---------------------------------------------------------------------------

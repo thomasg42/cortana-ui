@@ -1,0 +1,60 @@
+{
+ "version": "h1-20261226-87adab0d",
+ "made": "2026-12-26T12:44:52",
+ "source": "Google Gemini gemini-nano-banana-3, plan H1 (Thomas ran gemini/render.py); joined, matted and levelled by gemini/prepare.py (no drawn pixels)",
+ "segments": 5,
+ "cloudRepeat": [
+  2,
+  4
+ ],
+ "hullRepeat": 5,
+ "wallRepeat": 18,
+ "landGain": 1.0,
+ "nightGain": 1.0,
+ "sets": {
+  "desktop": {
+   "land": [
+    "land-0.webp",
+    "land-1.webp",
+    "land-2.webp",
+    "land-3.webp",
+    "land-4.webp"
+   ],
+   "night": [
+    "night-0.webp",
+    "night-1.webp",
+    "night-2.webp",
+    "night-3.webp",
+    "night-4.webp"
+   ],
+   "clouds": [
+    "clouds-weather.webp",
+    "clouds-cirrus.webp"
+   ],
+   "hull": "hull.webp",
+   "wall": "wall.webp"
+  },
+  "mobile": {
+   "land": [
+    "land-0-m.webp",
+    "land-1-m.webp",
+    "land-2-m.webp",
+    "land-3-m.webp",
+    "land-4-m.webp"
+   ],
+   "night": [
+    "night-0-m.webp",
+    "night-1-m.webp",
+    "night-2-m.webp",
+    "night-3-m.webp",
+    "night-4-m.webp"
+   ],
+   "clouds": [
+    "clouds-weather-m.webp",
+    "clouds-cirrus-m.webp"
+   ],
+   "hull": "hull-m.webp",
+   "wall": "wall-m.webp"
+  }
+ }
+}

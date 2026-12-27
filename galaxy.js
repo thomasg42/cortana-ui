@@ -16,6 +16,7 @@
   let haloWorld = null;
   let points = null;           // one star per note
   let dust = null;             // one grain per other file
+  let clouds = new Map();      // area -> its floating cloud of stars
   let linkLines = null;        // short wikilinks, drawn along the terrain
   let focusLinks = null;       // every link of the star under the pointer, through the interior
   let focusLinkFor = -1;
@@ -54,6 +55,26 @@
   let lastInteraction = Date.now();
   let booted = false;
   let galaxyBackdrop = null;
+
+  /* Ring motion (2026-12-23). Chief can put a hand on the Halo and turn it
+     back and forth like a wheel (the point he grabbed follows the pointer),
+     fling it and watch it coast down, or drag open space to tip and turn the
+     whole view, which coasts too. Arrow keys nudge both. Everything moves by
+     the clock, not by the frame, so a 120 Hz screen matches a 60 Hz one. */
+  const SPIN_IDLE = .036;          // rad/s: the ring's own slow turn at rest
+  const SPIN_MAX = 2.6;            // rad/s: the hardest fling
+  const SPIN_COAST_S = 1.6;        // a fling fades with this time constant
+  const ORBIT_IDLE = .0204;        // rad/s: the view's slow drift once idle
+  const ORBIT_COAST_S = .9;
+  const TILT_LIMIT = 1.15;         // how far the view tips over the ring
+  const clampTilt = (x) => Math.max(-TILT_LIMIT, Math.min(TILT_LIMIT, x));
+  let dragMode = null;             // 'spin' (a hand on the ring) or 'orbit' (dragging space)
+  let spinGrab = null;             // the grabbed point, in the ring's own frame
+  let spinVel = 0;                 // rad/s from a fling, on top of the idle turn
+  let orbitVel = { x: 0, y: 0 };   // rad/s from a fling of the view
+  let motionSamples = [];          // the last moments of a drag, for its release speed
+  let spinIdleFrom = 0;            // the idle turn eases back in from here
+  let lastTickAt = 0;
 
   const hash = (s) => {
     let h = 2166136261;
@@ -107,6 +128,10 @@
       dist: Math.min(clampDist(framing.length()), HOME_DIST - .6),
     };
     zoomDist = focusAnchor.dist;
+    // A ring or view still coasting from a fling would carry the framed star
+    // straight out of shot.
+    spinVel = 0;
+    orbitVel = { x: 0, y: 0 };
     applyFraming();
     lastInteraction = Date.now();
   }
@@ -160,7 +185,7 @@
 
     const hint = document.createElement('div');
     hint.id = 'galaxyHint';
-    hint.textContent = 'drag to orbit  ·  scroll to travel  ·  select a star to open its note  ·  Folders to zoom into the vault';
+    hint.textContent = 'drag the ring to spin it  ·  drag space to turn the view  ·  scroll to travel  ·  select a star to open its note  ·  Folders to zoom into the vault';
     document.body.appendChild(hint);
 
     const source = document.createElement('aside');
@@ -205,254 +230,8 @@
     rail.innerHTML = blocks.map((b, i) => `<div class="dayBlock ${i < active ? 'done' : ''} ${i === active ? 'active' : ''}"><span class="dt">${b[1]}</span>${b[2]}</div>`).join('');
   }
 
-  function starfield() {
-    const count = 1400;
-    const pos = [], col = [];
-    const tint = [new THREE.Color(0xffd8b0), new THREE.Color(0xdfe8ff), new THREE.Color(0xfff4e6), new THREE.Color(0xbfd4ff)];
-    for (let i = 0; i < count; i++) {
-      const r = 18 + Math.random() * 28;
-      const theta = Math.random() * Math.PI * 2;
-      const phi = Math.acos(2 * Math.random() - 1);
-      pos.push(r * Math.sin(phi) * Math.cos(theta), r * Math.cos(phi), r * Math.sin(phi) * Math.sin(theta));
-      const c = tint[i % tint.length].clone().multiplyScalar(.45 + Math.random() * .55);
-      col.push(c.r, c.g, c.b);
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-    return new THREE.Points(geo, new THREE.PointsMaterial({ size: .05, vertexColors: true, transparent: true, opacity: .62, depthWrite: false }));
-  }
-
-  /* ---------------------------------------------------------------------
-     The Halo's surface is generated on the GPU, once, into three textures
-     (land colour + water mask, surface normal + city lights, two cloud
-     decks), sampled on the ring by its real cylinder coordinates so the
-     terrain wraps seamlessly. The ring then shades itself every frame from
-     those maps: sunlight with a moving day/night terminator, shadows thrown
-     by the retaining walls and by the far side of the ring, drifting clouds
-     with their own shadows, a sun glint on open water, city lights on the
-     night side and atmospheric haze toward the horizon and the walls.
-
-     Simplex noise: Ashima Arts / Stefan Gustavson, webgl-noise, MIT licence.
-     --------------------------------------------------------------------- */
-  const SIMPLEX_GLSL = `
-vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
-vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
-float snoise(vec3 v) {
-  const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
-  const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
-  vec3 i = floor(v + dot(v, C.yyy));
-  vec3 x0 = v - i + dot(i, C.xxx);
-  vec3 g = step(x0.yzx, x0.xyz);
-  vec3 l = 1.0 - g;
-  vec3 i1 = min(g.xyz, l.zxy);
-  vec3 i2 = max(g.xyz, l.zxy);
-  vec3 x1 = x0 - i1 + C.xxx;
-  vec3 x2 = x0 - i2 + C.yyy;
-  vec3 x3 = x0 - D.yyy;
-  i = mod289(i);
-  vec4 p = permute(permute(permute(
-      i.z + vec4(0.0, i1.z, i2.z, 1.0))
-    + i.y + vec4(0.0, i1.y, i2.y, 1.0))
-    + i.x + vec4(0.0, i1.x, i2.x, 1.0));
-  float n_ = 0.142857142857;
-  vec3 ns = n_ * D.wyz - D.xzx;
-  vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
-  vec4 x_ = floor(j * ns.z);
-  vec4 y_ = floor(j - 7.0 * x_);
-  vec4 x = x_ * ns.x + ns.yyyy;
-  vec4 y = y_ * ns.x + ns.yyyy;
-  vec4 h = 1.0 - abs(x) - abs(y);
-  vec4 b0 = vec4(x.xy, y.xy);
-  vec4 b1 = vec4(x.zw, y.zw);
-  vec4 s0 = floor(b0) * 2.0 + 1.0;
-  vec4 s1 = floor(b1) * 2.0 + 1.0;
-  vec4 sh = -step(h, vec4(0.0));
-  vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
-  vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
-  vec3 p0 = vec3(a0.xy, h.x);
-  vec3 p1 = vec3(a0.zw, h.y);
-  vec3 p2 = vec3(a1.xy, h.z);
-  vec3 p3 = vec3(a1.zw, h.w);
-  vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
-  p0 *= norm.x; p1 *= norm.y; p2 *= norm.z; p3 *= norm.w;
-  vec4 m = max(0.6 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
-  m = m * m;
-  return 42.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
-}
-`;
-
-  const BAKE_VERT = `
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = vec4(position.xy, 0.0, 1.0);
-}
-`;
-
-  // Pass 0: land colour (sRGB) + water mask. Pass 1: tangent-space normal +
-  // city-light mask. Pass 2: two cloud decks.
-  const BAKE_FRAG = `
-uniform float uPass;
-uniform float uR;
-uniform float uH;
-uniform vec2 uTexel;
-varying vec2 vUv;
-${SIMPLEX_GLSL}
-float fbm6(vec3 p) {
-  float s = 0.0;
-  float a = 0.5;
-  for (int i = 0; i < 6; i++) { s += a * snoise(p); p = p * 2.02 + vec3(19.1, 7.3, 3.7); a *= 0.5; }
-  return s;
-}
-float fbm3(vec3 p) {
-  float s = 0.0;
-  float a = 0.5;
-  for (int i = 0; i < 3; i++) { s += a * snoise(p); p = p * 2.07 + vec3(5.2, 1.3, 8.9); a *= 0.5; }
-  return s;
-}
-float ridged(vec3 p) {
-  float s = 0.0;
-  float a = 0.55;
-  float w = 1.0;
-  for (int i = 0; i < 5; i++) {
-    float n = 1.0 - abs(snoise(p));
-    n = n * n;
-    s += n * a * w;
-    w = clamp(n * 1.6, 0.0, 1.0);
-    p = p * 2.13 + vec3(3.1, 11.7, 5.3);
-    a *= 0.5;
-  }
-  return s;
-}
-vec3 surf(vec2 uv) {
-  float th = uv.x * 6.28318530718;
-  return vec3(uR * sin(th), (uv.y - 0.5) * uH, uR * cos(th));
-}
-vec3 stretch(vec3 p) { return vec3(p.x, p.y * 1.3, p.z); }
-float landHeight(vec3 p, out float mtn, out float river) {
-  vec3 q = stretch(p);
-  vec3 w = vec3(fbm3(q * 0.9 + 3.7), fbm3(q * 0.9 + 9.1), fbm3(q * 0.9 + 15.3));
-  float macro = fbm3(q * 0.28 + 41.0);
-  float cont = fbm6(q * 1.55 + w * 0.85) + macro * 0.55 + 0.04;
-  float inland = smoothstep(0.0, 0.22, cont);
-  mtn = ridged(q * 3.2 + w * 0.6) * inland;
-  float rv = abs(fbm3(q * 2.4 + w * 1.7 + 27.0));
-  river = (1.0 - smoothstep(0.0, 0.022, rv)) * smoothstep(0.015, 0.09, cont) * (1.0 - smoothstep(0.3, 0.55, mtn));
-  return cont + mtn * 0.5 + fbm3(q * 14.0) * 0.045 - river * 0.06;
-}
-vec3 albedoAt(vec3 p, float h, float mtn, float river, out float water) {
-  vec3 q = stretch(p);
-  float moist = fbm3(q * 1.1 + 21.0) * 0.5 + 0.5 + fbm3(q * 4.3 + 2.0) * 0.12;
-  float cold = fbm3(q * 0.5 - 13.0) * 0.5 + 0.5;
-  float depth = clamp(-h * 2.6, 0.0, 1.0);
-  vec3 deep = vec3(0.006, 0.040, 0.105);
-  vec3 open = vec3(0.012, 0.105, 0.200);
-  vec3 shelf = vec3(0.040, 0.300, 0.330);
-  vec3 sea = mix(open, deep, smoothstep(0.15, 0.8, depth));
-  sea = mix(shelf, sea, smoothstep(0.0, 0.12, depth));
-  vec3 grass = vec3(0.075, 0.150, 0.040);
-  vec3 forest = vec3(0.028, 0.075, 0.026);
-  vec3 steppe = vec3(0.200, 0.170, 0.080);
-  vec3 desert = vec3(0.420, 0.320, 0.170);
-  vec3 sand = vec3(0.560, 0.480, 0.320);
-  vec3 rock = vec3(0.180, 0.165, 0.150);
-  vec3 snow = vec3(0.820, 0.850, 0.880);
-  vec3 land = mix(desert, steppe, smoothstep(0.22, 0.42, moist));
-  land = mix(land, grass, smoothstep(0.42, 0.58, moist));
-  land = mix(land, forest, smoothstep(0.60, 0.80, moist));
-  land = mix(land, rock, smoothstep(0.18, 0.55, mtn));
-  land = mix(land, snow, smoothstep(0.62, 0.82, mtn + cold * 0.22));
-  float beach = 1.0 - smoothstep(0.0, 0.03, h);
-  land = mix(land, sand, beach * 0.75 * (1.0 - smoothstep(0.55, 0.85, moist)));
-  land *= 0.8 + 0.4 * (fbm3(q * 42.0) * 0.5 + 0.5);
-  water = 1.0 - smoothstep(-0.006, 0.006, h);
-  vec3 col = mix(land, sea, water);
-  col = mix(col, shelf * 0.85, river * 0.9);
-  water = max(water, river * 0.85);
-  return col;
-}
-float cityAt(vec3 p, float h, float mtn, float river, float water) {
-  vec3 q = stretch(p);
-  float zone = smoothstep(0.55, 0.85, fbm3(q * 2.1 + 40.0) * 0.5 + 0.5);
-  float coast = 1.0 - smoothstep(0.0, 0.14, h);
-  float c = zone * (1.0 - water) * (1.0 - smoothstep(0.15, 0.45, mtn)) * (0.35 + 0.65 * max(coast, river));
-  float grain = smoothstep(0.62, 0.95, snoise(q * 160.0) * 0.5 + 0.5);
-  float roads = 1.0 - smoothstep(0.0, 0.03, abs(snoise(q * 22.0)));
-  return clamp(c * (0.25 + 0.9 * grain + 0.5 * roads), 0.0, 1.0);
-}
-vec2 cloudsAt(vec3 p) {
-  vec3 q = vec3(p.x, p.y * 1.4, p.z);
-  vec3 w = vec3(fbm3(q * 1.2 + 3.0), fbm3(q * 1.2 + 7.0), fbm3(q * 1.2 + 11.0));
-  float a = fbm6(q * 2.2 + w * 1.6);
-  float b = fbm6(q * 3.1 + w * 1.2 + 31.0);
-  a = smoothstep(-0.02, 0.55, a + fbm3(q * 11.0) * 0.12);
-  b = smoothstep(0.02, 0.6, b + fbm3(q * 13.0 + 4.0) * 0.12);
-  return vec2(a, b);
-}
-void main() {
-  vec3 p = surf(vUv);
-  if (uPass > 1.5) {
-    gl_FragColor = vec4(cloudsAt(p), 0.0, 1.0);
-    return;
-  }
-  float mtn;
-  float river;
-  float h = landHeight(p, mtn, river);
-  if (uPass < 0.5) {
-    float water;
-    vec3 col = albedoAt(p, h, mtn, river, water);
-    gl_FragColor = vec4(pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2)), water);
-    return;
-  }
-  vec3 Nout = normalize(vec3(p.x, 0.0, p.z));
-  vec3 T = vec3(Nout.z, 0.0, -Nout.x);
-  vec3 B = vec3(0.0, 1.0, 0.0);
-  float eT = uTexel.x * 6.28318530718 * uR * 1.5;
-  float eB = uTexel.y * uH * 1.5;
-  float m1;
-  float r1;
-  float hx1 = max(landHeight(p + T * eT, m1, r1), 0.0);
-  float hx0 = max(landHeight(p - T * eT, m1, r1), 0.0);
-  float hy1 = max(landHeight(p + B * eB, m1, r1), 0.0);
-  float hy0 = max(landHeight(p - B * eB, m1, r1), 0.0);
-  float k = 0.03;
-  vec3 tn = normalize(vec3(-(hx1 - hx0) / (2.0 * eT) * k, -(hy1 - hy0) / (2.0 * eB) * k, 1.0));
-  float water = 1.0 - smoothstep(-0.006, 0.006, h);
-  float city = cityAt(p, h, mtn, river, max(water, river * 0.85));
-  gl_FragColor = vec4(tn * 0.5 + 0.5, city);
-}
-`;
-
-  const HASH_GLSL = `
-float hash13(vec3 p3) {
-  p3 = fract(p3 * 0.1031);
-  p3 += dot(p3, p3.zyx + 31.32);
-  return fract((p3.x + p3.y) * p3.z);
-}
-float hash12(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-float vnoise(vec3 x) {
-  vec3 i = floor(x);
-  vec3 f = fract(x);
-  f = f * f * (3.0 - 2.0 * f);
-  float n000 = hash13(i);
-  float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
-  float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
-  float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
-  float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
-  float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
-  float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
-  float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
-  return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
-             mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
-}
-`;
+  /* The Halo's surface comes only from the Gemini pictures (below). Until they
+     load, or if they cannot, the ring shows plain material colours: no drawn surface. */
 
   const SURFACE_VERT = `
 varying vec3 vPos;
@@ -464,10 +243,35 @@ void main() {
 }
 `;
 
-  const TERRAIN_FRAG = `
-uniform sampler2D uAlbedo;
-uniform sampler2D uNormalMap;
-uniform sampler2D uClouds;
+  /* The Halo in Gemini pictures (plan H1, gemini/prepare.py -> assets/halo/).
+     The inner surface is split into segments, each sampling its own slice of
+     the joined day picture (alpha = the water matte cut out of it) and of
+     Gemini's night edit; clouds and hull plating repeat around the ring. The
+     shaders only light, shadow and animate those pictures: sunlight with the
+     moving terminator, wall and far-ring shadows, drifting clouds with their
+     shadows, sun glint on the water, the night lights, haze and the blinking
+     of the hull's own running lights. */
+  const SEG_VERT = `
+uniform float uSegStart;
+uniform float uSegLen;
+varying vec3 vPos;
+varying vec2 vUv;
+varying float vRingU;
+void main() {
+  vPos = position;
+  vUv = uv;
+  vRingU = uSegStart + uv.x * uSegLen;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+  const PICTURE_TERRAIN_FRAG = `
+uniform sampler2D uLand;
+uniform sampler2D uNight;
+uniform sampler2D uCloudA;
+uniform sampler2D uCloudB;
+uniform vec2 uCloudRep;
+uniform float uLandGain;
+uniform float uNightGain;
 uniform vec3 uSunObj;
 uniform vec3 uCamObj;
 uniform float uTime;
@@ -477,9 +281,7 @@ uniform float uWallIn;
 uniform float uCirc;
 varying vec3 vPos;
 varying vec2 vUv;
-${HASH_GLSL}
-// Light reaching a point of the inner surface: blocked by the retaining
-// wall on the sun's side, or by the far side of the ring itself.
+varying float vRingU;
 float ringShade(vec3 p, vec3 L) {
   float s = 1.0;
   float a = dot(L.xz, L.xz);
@@ -500,9 +302,10 @@ float ringShade(vec3 p, vec3 L) {
   }
   return s;
 }
-float cloudAt(vec2 uvA, vec2 uvB) {
-  float c = texture2D(uClouds, uvA).r * 0.75 + texture2D(uClouds, uvB).g * 0.55 - 0.16;
-  return smoothstep(0.1, 0.92, clamp(c, 0.0, 1.0));
+float cloudAt(float u, float v, float drift) {
+  float a = texture2D(uCloudA, vec2(u * uCloudRep.x + drift, v)).r;
+  float b = texture2D(uCloudB, vec2(u * uCloudRep.y - drift * 1.7 + 0.37, v)).r;
+  return clamp(a + b * 0.6 * (1.0 - a), 0.0, 1.0);
 }
 void main() {
   vec3 N = normalize(vec3(-vPos.x, 0.0, -vPos.z));
@@ -510,40 +313,25 @@ void main() {
   vec3 B = vec3(0.0, 1.0, 0.0);
   vec3 L = normalize(uSunObj);
   vec3 toCam = uCamObj - vPos;
-  float camDist = length(toCam);
-  vec3 V = toCam / max(camDist, 1e-4);
+  vec3 V = toCam / max(length(toCam), 1e-4);
 
-  vec4 A = texture2D(uAlbedo, vUv);
-  vec4 Nm = texture2D(uNormalMap, vUv);
-  vec3 albedo = pow(A.rgb, vec3(2.2));
+  vec4 A = texture2D(uLand, vUv);
+  vec3 albedo = pow(A.rgb, vec3(2.2)) * uLandGain;
   float water = A.a;
-  vec3 tn = Nm.xyz * 2.0 - 1.0;
-  vec3 n = normalize(T * tn.x + B * tn.y + N * max(tn.z, 0.15));
-  float city = Nm.a;
+  vec3 lights = pow(texture2D(uNight, vUv).rgb, vec3(2.2)) * uNightGain;
 
-  float closeUp = (1.0 - smoothstep(1.0, 4.2, camDist)) * (1.0 - water);
-  if (closeUp > 0.001) {
-    float d1 = vnoise(vPos * 230.0);
-    float d2 = vnoise(vPos * 690.0 + 11.0);
-    albedo *= mix(1.0, 0.74 + 0.36 * d1 + 0.16 * d2, closeUp);
-    vec3 jitter = T * (vnoise(vPos * 310.0 + 3.0) - 0.5) + B * (vnoise(vPos * 310.0 + 17.0) - 0.5);
-    n = normalize(n + jitter * 0.45 * closeUp);
-  }
-
-  float drift = uTime * 0.0016;
-  vec2 uvA = vec2(vUv.x + drift, vUv.y);
-  vec2 uvB = vec2(vUv.x - drift * 0.61 + 0.37, vUv.y);
-  float cloud = cloudAt(uvA, uvB);
+  float drift = uTime * 0.0032;
+  float cloud = cloudAt(vRingU, vUv.y, drift);
 
   float NdLg = dot(N, L);
   float shade = ringShade(vPos, L);
   float day = smoothstep(-0.04, 0.12, NdLg) * shade;
   vec2 off = vec2(dot(L, T) / uCirc, dot(L, B) / uBand) * (0.02 / max(NdLg, 0.18));
-  float cloudShade = 1.0 - 0.62 * cloudAt(uvA + off, uvB + off);
+  float cloudShade = 1.0 - 0.62 * cloudAt(vRingU + off.x, vUv.y + off.y, drift);
 
   vec3 sunCol = vec3(1.0, 0.95, 0.86) * 3.1;
   vec3 skyCol = vec3(0.30, 0.50, 0.85);
-  float diff = max(dot(n, L), 0.0);
+  float diff = max(NdLg, 0.0);
   vec3 col = albedo * (sunCol * diff * day * cloudShade + skyCol * (0.035 + 0.2 * day));
 
   vec3 H = normalize(L + V);
@@ -555,7 +343,7 @@ void main() {
   col = mix(col, cloudCol, cloud * 0.9);
 
   float nightF = 1.0 - smoothstep(0.0, 0.3, day);
-  col += vec3(1.0, 0.64, 0.3) * city * 2.2 * (1.0 - cloud * 0.85) * nightF;
+  col += lights * 2.6 * (1.0 - cloud * 0.85) * nightF;
 
   float fres = pow(1.0 - max(dot(N, V), 0.0), 5.0);
   float edge = smoothstep(0.6, 1.0, abs(vPos.y) / (uBand * 0.5));
@@ -570,65 +358,36 @@ void main() {
   gl_FragColor = vec4(pow(col, vec3(1.0 / 2.2)), 1.0);
 }
 `;
-
-  // Outer hull: brushed gunmetal plating with real panel seams that fade out
-  // (instead of shimmering) once a panel is smaller than a pixel, a dark
-  // spine, edge trim and two chasing rows of blue running lights.
-  const HULL_FRAG = `
+  const PICTURE_HULL_FRAG = `
+uniform sampler2D uHull;
+uniform float uHullRep;
 uniform vec3 uSunObj;
 uniform vec3 uCamObj;
 uniform float uTime;
 varying vec3 vPos;
 varying vec2 vUv;
-${HASH_GLSL}
 void main() {
   vec3 N = normalize(vec3(vPos.x, 0.0, vPos.z));
   vec3 L = normalize(uSunObj);
   vec3 V = normalize(uCamObj - vPos);
-
-  vec2 g = vec2(vUv.x * 1152.0, vUv.y * 7.0);
-  vec2 cell = floor(g);
-  vec2 f = fract(g);
-  vec2 fw = fwidth(g);
-  float aa = clamp(1.0 - max(fw.x, fw.y * 0.4) * 1.4, 0.0, 1.0);
-  vec2 sw = max(fw * 1.25, vec2(0.035, 0.03));
-  float seam = smoothstep(0.0, sw.x, f.x) * smoothstep(0.0, sw.x, 1.0 - f.x)
-             * smoothstep(0.0, sw.y, f.y) * smoothstep(0.0, sw.y, 1.0 - f.y);
-  seam = mix(1.0, seam, aa);
-  float bx = vUv.x * 48.0;
-  float bf = fract(bx);
-  float bw = max(fwidth(bx) * 1.5, 0.006);
-  float bigSeam = smoothstep(0.0, bw, bf) * smoothstep(0.0, bw, 1.0 - bf);
-
-  float pv = hash12(cell + vec2(floor(bx) * 13.0, 0.0));
-  vec3 base = mix(vec3(0.050, 0.056, 0.066), vec3(0.105, 0.112, 0.125), pv);
-  float y = vUv.y;
-  float spine = 1.0 - smoothstep(0.0, 0.04, abs(y - 0.5));
-  float trim = smoothstep(0.9, 0.94, abs(y - 0.5) * 2.0);
-  base = mix(base, vec3(0.026, 0.03, 0.036), spine * 0.85);
-  base = mix(base, vec3(0.15, 0.158, 0.172), trim * 0.65);
-  base *= mix(0.42, 1.0, seam) * mix(0.3, 1.0, bigSeam);
+  vec2 huv = vec2(vUv.x * uHullRep, vUv.y);
+  vec3 s = texture2D(uHull, huv).rgb;
+  vec3 base = pow(s, vec3(2.2));
+  float lum = dot(s, vec3(0.2126, 0.7152, 0.0722));
+  float glow = smoothstep(0.16, 0.38, s.b - s.r) * smoothstep(0.42, 0.75, s.b);
 
   float NdL = max(dot(N, L), 0.0);
   vec3 H = normalize(L + V);
-  float shin = mix(22.0, 140.0, pv);
-  float spec = pow(max(dot(N, H), 0.0), shin) * (0.25 + 0.5 * pv);
+  float spec = pow(max(dot(N, H), 0.0), 48.0) * (0.12 + 0.6 * lum);
   vec3 sunCol = vec3(1.0, 0.95, 0.86) * 3.1;
   float fres = pow(1.0 - max(dot(N, V), 0.0), 4.0);
   vec3 Rf = reflect(-V, N);
   vec3 env = mix(vec3(0.012, 0.016, 0.024), vec3(0.09, 0.12, 0.17), clamp(Rf.y * 0.5 + 0.5, 0.0, 1.0));
-  vec3 col = base * (sunCol * NdL * 0.8 + vec3(0.035, 0.045, 0.06));
-  col += sunCol * spec * NdL * seam;
+  vec3 col = base * (sunCol * NdL * 0.85 + vec3(0.045, 0.055, 0.07));
+  col += sunCol * spec * NdL;
   col += env * (0.2 + 0.8 * fres) * 0.55;
-
-  float lx = vUv.x * 288.0;
-  float lw = fwidth(lx);
-  float dotm = 1.0 - smoothstep(0.07, 0.07 + lw * 1.5 + 0.02, abs(fract(lx) - 0.5));
-  dotm = mix(0.18, dotm, clamp(1.0 - lw * 3.0, 0.0, 1.0));
-  float rowW = max(fwidth(y) * 1.2, 0.004);
-  float rowsM = (1.0 - smoothstep(0.0, rowW, abs(y - 0.24))) + (1.0 - smoothstep(0.0, rowW, abs(y - 0.76)));
-  float blink = 0.55 + 0.45 * sin(uTime * 1.6 + floor(lx) * 0.41);
-  col += vec3(0.32, 0.72, 1.0) * rowsM * dotm * blink * 1.6;
+  float blink = 0.55 + 0.45 * sin(uTime * 1.6 + floor(vUv.x * uHullRep * 48.0) * 0.41);
+  col += vec3(0.32, 0.72, 1.0) * glow * blink * 1.4;
 
   col = vec3(1.0) - exp(-col * 1.12);
   gl_FragColor = vec4(pow(col, vec3(1.0 / 2.2)), 1.0);
@@ -743,33 +502,13 @@ void main() {
     uTime: { value: 0 },
   };
   const mats = {};
-  let haloMaps = null;
-  let bakeFailed = false;
-
-  function flatTexture(r, g, b, a) {
-    const tex = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1, THREE.RGBAFormat);
-    tex.needsUpdate = true;
-    return tex;
-  }
 
   function buildMaterials() {
     if (mats.beacon) return;
     const shared = (extra) => Object.assign({}, ringUniforms, extra);
-    mats.terrain = new THREE.ShaderMaterial({
-      vertexShader: SURFACE_VERT, fragmentShader: TERRAIN_FRAG, side: THREE.BackSide,
-      extensions: { derivatives: true },
-      uniforms: shared({
-        uAlbedo: { value: flatTexture(22, 52, 82, 255) },
-        uNormalMap: { value: flatTexture(128, 128, 255, 0) },
-        uClouds: { value: flatTexture(0, 0, 0, 255) },
-        uR: { value: RING_R }, uBand: { value: RING_BAND }, uWallIn: { value: WALL_IN },
-        uCirc: { value: Math.PI * 2 * RING_R },
-      }),
-    });
-    mats.hull = new THREE.ShaderMaterial({
-      vertexShader: SURFACE_VERT, fragmentShader: HULL_FRAG,
-      extensions: { derivatives: true }, uniforms: shared({}),
-    });
+    // Plain colours until the Gemini pictures arrive (or if they never do).
+    mats.terrain = new THREE.MeshPhongMaterial({ color: 0x1d3a52, emissive: 0x050b10, shininess: 18, side: THREE.BackSide });
+    mats.hull = new THREE.MeshPhongMaterial({ color: 0x3a434c, emissive: 0x080c10, specular: 0x8aa0b4, shininess: 50 });
     const pointUniforms = () => shared({ uMorph: { value: 1 }, uScale: { value: 400 }, uMaxPx: { value: 72 } });
     mats.beacon = new THREE.ShaderMaterial({
       vertexShader: BEACON_VERT, fragmentShader: BEACON_FRAG, uniforms: pointUniforms(),
@@ -792,61 +531,85 @@ void main() {
     });
   }
 
-  /* One-time GPU bake of the Halo surface. Returns false when there is no
-     WebGL renderer yet (the tick retries) — the ring shows a plain ocean
-     until then, for a frame or two at most. */
-  function bakeHaloMaps() {
-    if (haloMaps) return true;
-    if (bakeFailed || !haloWorld || typeof renderer === 'undefined' || !renderer || typeof renderer.setRenderTarget !== 'function') return false;
-    const disposable = [];
-    try {
-      const caps = renderer.capabilities || {};
-      const maxTex = caps.maxTextureSize || 4096;
-      const small = Math.min(window.innerWidth || 0, window.innerHeight || 0) < 700;
-      const W = Math.min(small ? 4096 : 8192, maxTex);
-      const H = Math.max(64, W / 32);
-      const aniso = caps.getMaxAnisotropy ? Math.min(8, caps.getMaxAnisotropy()) : 1;
-      const target = (w, h) => {
-        const rt = new THREE.WebGLRenderTarget(w, h, {
-          wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping,
-          minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
-          format: THREE.RGBAFormat, type: THREE.UnsignedByteType,
-          generateMipmaps: true, depthBuffer: false, stencilBuffer: false,
+  /* The Gemini pictures. assets/halo/manifest.json (written by
+     gemini/prepare.py) names a desktop and a half-size phone set; phones and
+     small GPUs take the phone set. Until the pictures exist (the manifest is
+     missing) the ring keeps the interim GPU-drawn surface above. */
+  const HALO_PICTURES = 'assets/halo/';
+  let haloPictures = null;          // null until asked; then { state: 'loading' | 'ready' | 'none' }
+
+  function loadHaloPictures() {
+    if (haloPictures || !haloWorld || typeof renderer === 'undefined' || !renderer) return;
+    haloPictures = { state: 'loading' };
+    const caps = renderer.capabilities || {};
+    const small = Math.min(window.innerWidth || 0, window.innerHeight || 0) < 700 || (caps.maxTextureSize || 4096) < 4096;
+    const aniso = caps.getMaxAnisotropy ? Math.min(8, caps.getMaxAnisotropy()) : 1;
+    fetch(`${HALO_PICTURES}manifest.json`, { cache: 'no-cache' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((m) => {
+        const set = m && m.sets && (m.sets[small ? 'mobile' : 'desktop'] || m.sets.desktop);
+        if (!set || !Array.isArray(set.land) || set.land.length !== m.segments) { haloPictures.state = 'none'; return null; }
+        const loader = new THREE.TextureLoader();
+        const one = (file, repeat) => new Promise((resolve, reject) => {
+          loader.load(`${HALO_PICTURES}${file}?v=${encodeURIComponent(m.version || '')}`, (tex) => {
+            tex.wrapS = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+            tex.wrapT = THREE.ClampToEdgeWrapping;
+            tex.anisotropy = aniso;
+            tex.needsUpdate = true;
+            resolve(tex);
+          }, undefined, () => reject(new Error(`could not load ${file}`)));
         });
-        rt.texture.anisotropy = aniso;
-        return rt;
-      };
-      const maps = { albedo: target(W, H), normal: target(W, H), clouds: target(W / 2, H / 2) };
+        return Promise.all([
+          Promise.all(set.land.map((f) => one(f, false))),
+          Promise.all(set.night.map((f) => one(f, false))),
+          Promise.all(set.clouds.map((f) => one(f, true))),
+          one(set.hull, true),
+          one(set.wall, true),
+        ]).then(([land, night, clouds, hull, wall]) => {
+          applyHaloPictures(m, { land, night, clouds, hull, wall });
+          haloPictures.state = 'ready';
+        });
+      })
+      .catch((err) => {
+        haloPictures.state = 'none';
+        console.warn('Halo pictures did not load; the ring keeps its current surface.', err);
+      });
+  }
+
+  function applyHaloPictures(m, tex) {
+    const u = haloWorld.userData;
+    const K = m.segments;
+    const shared = (extra) => Object.assign({}, ringUniforms, extra);
+    const cloudRep = new THREE.Vector2((m.cloudRepeat || [2, 4])[0], (m.cloudRepeat || [2, 4])[1]);
+    u.pictureSegments = [];
+    for (let k = 0; k < K; k++) {
       const mat = new THREE.ShaderMaterial({
-        vertexShader: BAKE_VERT, fragmentShader: BAKE_FRAG, depthTest: false, depthWrite: false,
-        uniforms: { uPass: { value: 0 }, uR: { value: RING_R }, uH: { value: RING_BAND }, uTexel: { value: new THREE.Vector2(1 / W, 1 / H) } },
+        vertexShader: SEG_VERT, fragmentShader: PICTURE_TERRAIN_FRAG, side: THREE.BackSide,
+        uniforms: shared({
+          uLand: { value: tex.land[k] }, uNight: { value: tex.night[k] },
+          uCloudA: { value: tex.clouds[0] }, uCloudB: { value: tex.clouds[1] }, uCloudRep: { value: cloudRep },
+          uLandGain: { value: m.landGain || 1 }, uNightGain: { value: m.nightGain || 1 },
+          uSegStart: { value: k / K }, uSegLen: { value: 1 / K },
+          uR: { value: RING_R }, uBand: { value: RING_BAND }, uWallIn: { value: WALL_IN },
+          uCirc: { value: Math.PI * 2 * RING_R },
+        }),
       });
-      const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
-      quad.frustumCulled = false;
-      disposable.push(mat, quad.geometry);
-      const bakeScene = new THREE.Scene();
-      bakeScene.add(quad);
-      const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-      const prevTarget = renderer.getRenderTarget();
-      [['albedo', 0], ['normal', 1], ['clouds', 2]].forEach(([key, pass]) => {
-        mat.uniforms.uPass.value = pass;
-        renderer.setRenderTarget(maps[key]);
-        renderer.render(bakeScene, cam);
-      });
-      renderer.setRenderTarget(prevTarget);
-      const u = mats.terrain.uniforms;
-      u.uAlbedo.value = maps.albedo.texture;
-      u.uNormalMap.value = maps.normal.texture;
-      u.uClouds.value = maps.clouds.texture;
-      haloMaps = maps;
-      return true;
-    } catch (err) {
-      bakeFailed = true;
-      console.warn('Halo surface bake failed; the ring keeps its plain ocean.', err);
-      return false;
-    } finally {
-      disposable.forEach((d) => d.dispose());
+      const geo = new THREE.CylinderGeometry(RING_R, RING_R, RING_BAND, Math.ceil(768 / K), 1, true, k * Math.PI * 2 / K, Math.PI * 2 / K);
+      const seg = new THREE.Mesh(geo, mat);
+      u.spinner.add(seg);
+      u.pictureSegments.push(seg);
     }
+    u.terrain.visible = false;         // the interim GPU-drawn surface steps aside
+    u.hull.material = new THREE.ShaderMaterial({
+      vertexShader: SURFACE_VERT, fragmentShader: PICTURE_HULL_FRAG,
+      uniforms: shared({ uHull: { value: tex.hull }, uHullRep: { value: m.hullRepeat || 5 } }),
+    });
+    tex.wall.repeat.set(m.wallRepeat || 18, 1);
+    u.wallFace.map = tex.wall;
+    u.wallFace.color.set(0xffffff);
+    u.wallFace.emissive.set(0x05080b);
+    u.wallFace.needsUpdate = true;
+    // The backdrop picture carries the stars now; the drawn dot field goes.
   }
 
   /* The Ring itself: terrain inside, plated hull outside, retaining walls
@@ -869,11 +632,18 @@ void main() {
     const wallMat = new THREE.MeshPhongMaterial({
       color: 0x2c353e, emissive: 0x0a1016, specular: 0x9fb4c6, shininess: 60, side: THREE.DoubleSide,
     });
+    // The wall faces get their own material so the Gemini plating can go on
+    // them alone; the thin lip keeps plain metal. Their UVs run around the
+    // ring (u) and across the wall (v), so a plating picture can repeat.
+    const wallFace = wallMat.clone();
     const wallGeo = new THREE.RingGeometry(R - WALL_IN, R + HULL + .012, SEGMENTS, 1);
+    const wallUv = wallGeo.attributes.uv;
+    for (let j = 0, n = 0; j <= 1; j++) for (let i = 0; i <= SEGMENTS; i++, n++) wallUv.setXY(n, i / SEGMENTS, j);
+    wallUv.needsUpdate = true;
     const lipGeo = new THREE.CylinderGeometry(R - WALL_IN, R - WALL_IN, WALL_LIP, SEGMENTS, 1, true);
     for (const side of [1, -1]) {
       for (const lift of [0, WALL_LIP]) {
-        const wall = new THREE.Mesh(wallGeo, wallMat);
+        const wall = new THREE.Mesh(wallGeo, wallFace);
         wall.rotation.x = -Math.PI / 2;
         wall.position.y = side * (BAND / 2 + lift);
         spinner.add(wall);
@@ -907,10 +677,16 @@ void main() {
     focusMarker = obsidianMarker();
     spinner.add(focusMarker);
 
+    // What a hand can grab: an invisible band a little wider than the ring,
+    // so the thin ring is easy to catch with a finger.
+    const grip = new THREE.Mesh(
+      new THREE.CylinderGeometry(R + HULL * .5, R + HULL * .5, BAND * 1.9, 96, 1, true),
+      new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, visible: false }));
+    spinner.add(grip);
+
     ring.rotation.set(.96, .08, -.27);
     ring.position.set(0, -.15, -1.55);
-    ring.userData.spinner = spinner;
-    ring.userData.sun = sun;
+    Object.assign(ring.userData, { spinner, sun, tilt, terrain, hull, grip, wallFace });
     return ring;
   }
 
@@ -937,7 +713,7 @@ void main() {
     galaxy = new THREE.Group();
     galaxy.visible = false;
     haloWorld = buildHaloWorld();
-    galaxy.add(starfield(), haloWorld);
+    galaxy.add(haloWorld);
     galaxy.rotation.x = -.08;
     scene.add(galaxy);
     galaxy.updateMatrixWorld(true);
@@ -945,16 +721,17 @@ void main() {
     haloWorld.userData.sun.position.copy(SUN_RING).multiplyScalar(30);
     raycaster = new THREE.Raycaster();
     raycaster.params.Points.threshold = .13;
-    bakeHaloMaps();
+    // The surface comes from the tick: the Gemini pictures when they exist,
+    // the interim GPU bake only when they do not.
   }
 
-  /* The whole vault lives ON the Halo. Each area of the vault (a top-level
-     folder, or a wiki/ section) owns one arc of the ring's inner surface, sized
-     by how much is in it. Notes are the stars, packed in rows across the band
-     and ordered by folder so neighbours on the ring are neighbours on disk.
-     Every other file — canvases, PDFs, images, scraped manuals — is dust on the
-     terrain of its area's arc. Coordinates are in the ring's spinner space, so
-     the stars ride the ring as it turns. */
+  /* The whole vault floats INSIDE the Halo. Each area of the vault (a
+     top-level folder, or a wiki/ section) owns one arc of the ring, sized by
+     how much is in it, and its notes float as a 3D cloud of stars in that
+     arc's slice of the open interior (areaCloud). Every other file —
+     canvases, PDFs, images, scraped manuals — is a faint haze of dust around
+     its area's cloud. Coordinates are in the ring's spinner space, so the
+     clouds turn with the ring. */
   const ringPoint = (theta, y, r) => new THREE.Vector3(Math.cos(theta) * r, y, Math.sin(theta) * r);
 
   function ringArcs(data) {
@@ -976,27 +753,78 @@ void main() {
     return arcs;
   }
 
+  /* The stars float in the ring's open interior, not on its surface: one 3D
+     cloud per area, Obsidian's graph in depth. Each cloud sits inside its own
+     arc's slice of the ring, somewhere between the hub and the rim and a
+     little above or below the ring's plane, so the clouds stack in depth as
+     the ring turns. Inside a cloud, notes of one folder gather into a knot.
+     Everything is seeded by name, so a note keeps its spot between builds. */
+  const CLOUD_Y = 1.35;                    // how far above/below the ring's plane a star may float
+  const CLOUD_R_MIN = .9, CLOUD_R_MAX = RING_R - 1.05;
+  const gauss = (seed) => (rand(seed) + rand(seed + 11) + rand(seed + 23) - 1.5) * 1.15;
+  const clampTo = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  function areaCloud(group, arc, count) {
+    const s = hash('cloud:' + group);
+    const rc = RING_R * (.36 + .3 * rand(s));
+    const size = Math.min(1.2, .32 + Math.cbrt(Math.max(1, count)) * .13);
+    const yc = (rand(s + 1) - .5) * 2 * (CLOUD_Y - size * .6);
+    // Round clouds: an area with a narrow arc may spill a little past it rather than stand as a thin column.
+    return { theta: arc.start + arc.span / 2, rc, yc, size, half: Math.min(Math.max(arc.span * .46, size * .75 / rc), size * 1.1 / rc) };
+  }
+  // One point of a cloud from three bell-curve offsets (angle, radius, height).
+  function cloudPoint(c, ga, gr, gy, spread = 1) {
+    const theta = c.theta + clampTo(ga * .5 * spread, -1, 1) * c.half;
+    const r = clampTo(c.rc + gr * c.size * spread, CLOUD_R_MIN, CLOUD_R_MAX);
+    const y = clampTo(c.yc + gy * c.size * .6 * spread, -CLOUD_Y, CLOUD_Y);
+    return ringPoint(theta, y, r);
+  }
+
+  // A few gentle passes that nudge stars sitting almost on top of each other
+  // apart, so every orb in a cloud stays its own clickable point.
+  const STAR_GAP = .05;
+  function spreadApart(ps) {
+    for (let pass = 0; pass < 4; pass++) {
+      let moved = false;
+      for (let i = 0; i < ps.length; i++) for (let j = i + 1; j < ps.length; j++) {
+        const a = ps[i], b = ps[j];
+        const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= STAR_GAP * STAR_GAP) continue;
+        const d = Math.sqrt(d2) || 1e-4, push = (STAR_GAP - d) / 2 / d;
+        const ux = d2 ? dx : 1e-4 * (1 + (i % 3)), uy = d2 ? dy : 1e-4 * (1 + (j % 3)), uz = d2 ? dz : 1e-4;
+        a.x -= ux * push; a.y -= uy * push; a.z -= uz * push;
+        b.x += ux * push; b.y += uy * push; b.z += uz * push;
+        moved = true;
+      }
+      for (const q of ps) {                      // stay inside the interior
+        const r = Math.hypot(q.x, q.z), rr = clampTo(r, CLOUD_R_MIN, CLOUD_R_MAX);
+        if (rr !== r) { q.x *= rr / r; q.z *= rr / r; }
+        q.y = clampTo(q.y, -CLOUD_Y, CLOUD_Y);
+      }
+      if (!moved) break;
+    }
+  }
+
   function layoutGraph(data, arcs) {
     const byGroup = new Map();
     data.nodes.forEach((n) => { if (!byGroup.has(n.group)) byGroup.set(n.group, []); byGroup.get(n.group).push(n); });
     const positions = new Array(data.nodes.length);
-    const H = RING_BAND * .76;
+    clouds = new Map();
     for (const [group, list] of byGroup) {
       const arc = arcs.get(group);
       if (!arc) continue;
-      list.sort((x, y) => String(x.folder || '').localeCompare(String(y.folder || ''))
-        || String(x.path).localeCompare(String(y.path)));
-      const arcLen = Math.max(.05, arc.span * RING_R);
-      const rows = Math.max(1, Math.min(7, Math.round(Math.sqrt(list.length * H / arcLen))));
-      const cols = Math.ceil(list.length / rows);
-      list.forEach((node, i) => {
+      const c = areaCloud(group, arc, list.length);
+      clouds.set(group, c);
+      list.forEach((node) => {
         const seed = hash(node.path);
-        const col = Math.floor(i / rows), row = i % rows;
-        const theta = arc.start + arc.span * (col + .5 + (rand(seed) - .5) * .35) / cols;
-        const y = -H / 2 + H * (row + .5 + (rand(seed + 1) - .5) * .4) / rows;
-        // Hover just above the terrain so the star reads as standing on it.
-        positions[node.id] = ringPoint(theta, y, RING_R - .07 - rand(seed + 2) * .07);
+        const fs = hash('folder:' + (node.folder || ''));
+        // The folder's knot inside the cloud, then the note inside the knot.
+        const ga = gauss(fs) * .7 + gauss(seed) * .6;
+        const gr = gauss(fs + 3) * .55 + gauss(seed + 3) * .5;
+        const gy = gauss(fs + 5) * .55 + gauss(seed + 5) * .5;
+        positions[node.id] = cloudPoint(c, ga, gr, gy);
       });
+      spreadApart(list.map((n) => positions[n.id]));
     }
     return positions;
   }
@@ -1006,30 +834,49 @@ void main() {
      by the area's name), so a live rebuild can glide every grain from where
      it was to where its arc now ends up. */
   const DUST_MAX = 30000;
+  // Grains per area: one per file, or past the cap each area's fair share of
+  // exactly DUST_MAX (largest remainder, so rounding never overshoots), with
+  // at least one grain for every area that has files.
+  function dustShares(other, arcs) {
+    const groups = Object.keys(other).filter((g) => other[g] > 0 && arcs.get(g));
+    const total = groups.reduce((sum, g) => sum + other[g], 0);
+    const share = {};
+    if (total <= DUST_MAX) { for (const g of groups) share[g] = other[g]; return share; }
+    const exact = groups.map((g) => [g, other[g] * DUST_MAX / total]);
+    let left = DUST_MAX;
+    for (const [g, q] of exact) { share[g] = Math.floor(q); left -= share[g]; }
+    exact.sort((a, b) => (b[1] % 1) - (a[1] % 1));
+    for (let i = 0; left > 0 && i < exact.length; i++, left--) share[exact[i][0]] += 1;
+    for (const g of groups) {
+      if (share[g]) continue;
+      const donor = groups.reduce((a, b) => (share[a] >= share[b] ? a : b));
+      if (share[donor] > 1) { share[donor] -= 1; share[g] = 1; }
+    }
+    return share;
+  }
   function buildDust(data, arcs, prevArcs, colorFor) {
-    const other = data.otherFiles || {};
-    const total = Object.values(other).reduce((sum, n) => sum + n, 0);
-    if (!total) return null;
-    const scale = Math.min(1, DUST_MAX / total);
+    const share = dustShares(data.otherFiles || {}, arcs);
+    if (!Object.keys(share).length) return null;
     const pos = [], from = [], col = [], seeds = [];
-    for (const [group, count] of Object.entries(other)) {
+    for (const [group, grains] of Object.entries(share)) {
       const arc = arcs.get(group);
-      if (!arc) continue;
       const was = prevArcs && prevArcs.get(group);
       const next = prng(hash(group));
-      const grains = Math.max(1, Math.round(count * scale));
-      // Still one grain per file, but a crowded arc glows instead of turning
-      // into a solid slab: grains dim with how tightly their arc is packed.
-      const perUnit = grains / Math.max(.05, arc.span * RING_R);
-      const c = new THREE.Color(colorFor(group)).multiplyScalar(.62 * Math.max(.1, Math.min(1, 300 / perUnit)));
+      const notes = arc.notes || 0;
+      const cl = clouds.get(group) || areaCloud(group, arc, notes);
+      const clw = was ? areaCloud(group, was, notes) : cl;
+      // Still one grain per file, but a crowded cloud glows as a haze instead
+      // of turning solid: grains dim with how tightly their cloud is packed.
+      const volume = (2 * cl.half * cl.rc) * (cl.size * 3.4) * (cl.size * 2.7);
+      const perUnit = grains / Math.max(.05, volume);
+      const c = new THREE.Color(colorFor(group)).multiplyScalar(.55 * Math.max(.08, Math.min(1, 600 / perUnit)));
+      const g3 = () => (next() + next() + next() - 1.5) * 1.15;
       for (let i = 0; i < grains; i++) {
-        const u = next();
-        const y = (next() - .5) * RING_BAND * .84;
-        const r = RING_R - .012 - next() * .035;
-        const theta = arc.start + arc.span * u;
-        pos.push(Math.cos(theta) * r, y, Math.sin(theta) * r);
-        const t0 = was ? was.start + was.span * u : theta;
-        from.push(Math.cos(t0) * r, y, Math.sin(t0) * r);
+        const ga = g3(), gr = g3(), gy = g3();
+        const p = cloudPoint(cl, ga, gr, gy, 1.7);
+        pos.push(p.x, p.y, p.z);
+        const q = was ? cloudPoint(clw, ga, gr, gy, 1.7) : p;
+        from.push(q.x, q.y, q.z);
         col.push(c.r, c.g, c.b);
         seeds.push(next());
       }
@@ -1045,7 +892,7 @@ void main() {
     return grains;
   }
 
-  /* Wikilinks between neighbouring notes run as faint arcs over the terrain.
+  /* Wikilinks between neighbouring notes run as faint arcs through their clouds.
      Long links — across the ring — stay hidden until their star is hovered or
      selected (showFocusLinks), so the interior never fills with a web. */
   const LINK_OPACITY = .15;   // faint enough that the terrain reads through
@@ -1245,7 +1092,7 @@ void main() {
       const p = nodePositions[node.id];
       pos.push(p.x, p.y, p.z);
       const before = prevPos.get(node.path);
-      const start = before || (isLive ? p.clone().multiplyScalar((RING_R - .65) / Math.max(.01, Math.hypot(p.x, p.z))).setY(p.y) : p);
+      const start = before || (isLive ? p.clone().setY(p.y + .9) : p);
       from.push(start.x, start.y, start.z);
       const c = new THREE.Color(colorFor(node.group));
       baseColors[node.id] = c.clone();
@@ -1266,13 +1113,15 @@ void main() {
     points = new THREE.Points(pointGeo, mats.beacon);
     points.frustumCulled = false;
 
-    // Stars, links, dust and arc names all ride the spinner with the terrain.
+    // Stars, links, dust and area names float inside the ring and turn with it.
     dust = buildDust(data, arcs, isLive ? prevArcs : null, colorFor);
     if (dust) { spinner.add(dust); dataObjects.push(dust); }
     for (const [group, arc] of arcs) {
       if (arc.span * RING_R < .9) continue;               // too narrow to carry a name
       const label = arcLabel(group, `${arc.notes} notes${arc.other ? ` · ${arc.other.toLocaleString()} files` : ''}`, colorFor(group));
-      label.position.copy(ringPoint(arc.start + arc.span / 2, RING_BAND / 2 + .2, RING_R - .32));
+      const c = clouds.get(group);
+      label.position.copy(c ? ringPoint(c.theta, c.yc, Math.min(RING_R - .45, c.rc + c.size * 1.15 + .25))
+        : ringPoint(arc.start + arc.span / 2, RING_BAND / 2 + .2, RING_R - .32));
       spinner.add(label);
       dataObjects.push(label);
     }
@@ -1335,7 +1184,9 @@ void main() {
     const arc = lastArcs && lastArcs.get(group);
     if (!arc) return;
     setView('galaxy');
-    const frame = ringFraming(ringPoint(arc.start + arc.span / 2, 0, RING_R - .1), Math.min(HOME_DIST - .8, 2.4 + arc.span * RING_R * .3));
+    const c = clouds.get(group);
+    const frame = c ? ringFraming(ringPoint(c.theta, c.yc, c.rc), Math.min(HOME_DIST - .8, 2.4 + c.size * 2.2))
+      : ringFraming(ringPoint(arc.start + arc.span / 2, 0, RING_R - .1), Math.min(HOME_DIST - .8, 2.4 + arc.span * RING_R * .3));
     if (frame) focusOn(frame.world, frame.offset);
     showToast(`${group} · ${arc.other.toLocaleString()} files as dust`, 'save');
   }
@@ -2020,6 +1871,11 @@ void main() {
     ring: () => ({ galaxy, points, haloWorld, nodePositions, focusAnchor, targetCamera, targetLook, RING_R, RING_BAND, focusMarker, linkLines }),
     // The live push channel (tests/galaxy-live-sync.test.mjs).
     liveLoop: () => liveLoop(), liveState: () => live, hud: () => ({ toast: toast.text }),
+    // Grabbing and spinning the ring (tests/halo-motion.test.mjs).
+    bindControls: () => bindControls(),
+    motion: () => ({ spinVel, orbitVel: { ...orbitVel }, dragMode, dragging, spinIdleFrom, TILT_LIMIT, SPIN_MAX }),
+    haloPictures: () => haloPictures,
+    applyHaloPictures: (m, tex) => applyHaloPictures(m, tex),
   };
 
   window.cortanaOpenFolder = (relPath) => openFolder(relPath);
@@ -2455,13 +2311,102 @@ void main() {
   }
   setInterval(pollLiveVault, LIVE_POLL_MS);
 
+  /* The point of the ring under the pointer, if any, in the ring's own frame
+     (radius, height along the axis, angle around it). */
+  function ringGrabAt(clientX, clientY) {
+    const grip = haloWorld && haloWorld.userData.grip;
+    if (!grip || !raycaster || !camera) return null;
+    pointer.x = (clientX / (window.innerWidth || 1)) * 2 - 1;
+    pointer.y = -(clientY / (window.innerHeight || 1)) * 2 + 1;
+    raycaster.setFromCamera(pointer, camera);
+    const hit = raycaster.intersectObject(grip)[0];
+    if (!hit) return null;
+    const p = haloWorld.userData.spinner.worldToLocal(hit.point.clone());
+    return { r: Math.hypot(p.x, p.z), y: p.y, phi: Math.atan2(p.x, p.z), sx: clientX, sy: clientY };
+  }
+
+  // Where the grabbed point would be on screen if the ring were turned to `rot`.
+  let _gripA = null;
+  let _gripB = null;
+  function grabOnScreen(rot, out) {
+    const a = spinGrab.phi + rot;
+    out.set(spinGrab.r * Math.sin(a), spinGrab.y, spinGrab.r * Math.cos(a)).applyMatrix4(haloWorld.userData.tilt.matrixWorld).project(camera);
+    return out;
+  }
+
+  /* Turn the ring so the grabbed point follows the pointer along the rim:
+     the pointer's motion is measured along the rim's own direction on
+     screen, so a drag right on the near side and a drag left on the far side
+     both pull the ring the way the hand goes. Where the rim runs straight at
+     the viewer, a plain sideways drag turns it instead. */
+  function spinBy(clientX, clientY) {
+    const spinner = haloWorld.userData.spinner;
+    if (!_gripA) { _gripA = new THREE.Vector3(); _gripB = new THREE.Vector3(); }
+    const w = window.innerWidth || 1, h = window.innerHeight || 1;
+    const p0 = grabOnScreen(spinner.rotation.y, _gripA);
+    const p1 = grabOnScreen(spinner.rotation.y + .01, _gripB);
+    const tx = (p1.x - p0.x) * w / 2 / .01, ty = -(p1.y - p0.y) * h / 2 / .01;    // px per radian
+    const dx = clientX - spinGrab.sx, dy = clientY - spinGrab.sy;
+    spinGrab.sx = clientX; spinGrab.sy = clientY;
+    const t2 = tx * tx + ty * ty;
+    const turn = t2 > 900 ? (dx * tx + dy * ty) / t2 : dx * .006 * (tx < 0 ? -1 : 1);
+    spinner.rotation.y += Math.max(-.3, Math.min(.3, turn));
+    noteMotion(spinner.rotation.y, 0);
+  }
+
+  function noteMotion(a, b) {
+    const t = Date.now();
+    motionSamples.push({ t, a, b });
+    while (motionSamples.length > 2 && t - motionSamples[0].t > 120) motionSamples.shift();
+  }
+
+  // How fast the drag was moving when it was let go; zero if it was held still.
+  function releaseSpeed() {
+    const s = motionSamples;
+    motionSamples = [];
+    if (s.length < 2 || Date.now() - s[s.length - 1].t > 80) return { a: 0, b: 0 };
+    const dt = (s[s.length - 1].t - s[0].t) / 1000;
+    if (dt < .012) return { a: 0, b: 0 };
+    return { a: (s[s.length - 1].a - s[0].a) / dt, b: (s[s.length - 1].b - s[0].b) / dt };
+  }
+
+  function startDrag(clientX, clientY, mode) {
+    dragging = true;
+    dragStart = { x: clientX, y: clientY };
+    rotationStart = { x: galaxy.rotation.x, y: galaxy.rotation.y };
+    motionSamples = [];
+    dragMode = mode;
+    if (mode === 'spin') spinVel = 0;            // a hand on the ring stops its coast, as on a wheel
+    else orbitVel = { x: 0, y: 0 };
+  }
+
+  function orbitTo(clientX, clientY, sx, sy) {
+    galaxy.rotation.y = rotationStart.y + (clientX - dragStart.x) * sx;
+    galaxy.rotation.x = clampTilt(rotationStart.x + (clientY - dragStart.y) * sy);
+    noteMotion(galaxy.rotation.y, galaxy.rotation.x);
+  }
+
+  function endDrag() {
+    const v = releaseSpeed();
+    if (dragMode === 'spin') {
+      spinVel = Math.max(-SPIN_MAX, Math.min(SPIN_MAX, v.a));
+      spinIdleFrom = Date.now();
+    } else if (dragMode === 'orbit') {
+      orbitVel = { x: Math.max(-2, Math.min(2, v.b)), y: Math.max(-2, Math.min(2, v.a)) };
+    }
+    dragMode = null;
+    spinGrab = null;
+    dragging = false;
+    lastInteraction = Date.now();
+  }
+
   function bindControls() {
     window.addEventListener('resize', updateHomeFrame);
     window.addEventListener('mousemove', (e) => {
       if (!window.cortanaGalaxyActive || !galaxy) return;
       if (dragging) {
-        galaxy.rotation.y = rotationStart.y + (e.clientX - dragStart.x) * .004;
-        galaxy.rotation.x = Math.max(-.7, Math.min(.7, rotationStart.x + (e.clientY - dragStart.y) * .003));
+        if (dragMode === 'spin' && spinGrab) spinBy(e.clientX, e.clientY);
+        else orbitTo(e.clientX, e.clientY, .004, .003);
         lastInteraction = Date.now();
         return;
       }
@@ -2471,17 +2416,35 @@ void main() {
         nodeTip.className = 'file'; nodeTip.style.display = 'block';
         nodeTip.style.left = Math.min(e.clientX + 14, window.innerWidth - 260) + 'px';
         nodeTip.style.top = (e.clientY - 28) + 'px'; document.body.style.cursor = 'pointer';
-      } else if (!overUI(e)) { nodeTip.style.display = 'none'; document.body.style.cursor = ''; }
+      } else if (!overUI(e)) {
+        nodeTip.style.display = 'none';
+        document.body.style.cursor = ringGrabAt(e.clientX, e.clientY) ? 'grab' : '';
+      }
     });
     window.addEventListener('mousedown', (e) => {
-      if (!window.cortanaGalaxyActive || !galaxy || overUI(e)) return;
-      dragging = true; dragStart = { x: e.clientX, y: e.clientY }; rotationStart = { x: galaxy.rotation.x, y: galaxy.rotation.y };
+      if (!window.cortanaGalaxyActive || !galaxy || overUI(e) || e.button === 2) return;
+      spinGrab = ringGrabAt(e.clientX, e.clientY);
+      startDrag(e.clientX, e.clientY, spinGrab ? 'spin' : 'orbit');
+      if (spinGrab) document.body.style.cursor = 'grabbing';
     });
     window.addEventListener('mouseup', (e) => {
       if (!dragging) return;
       const moved = Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y);
-      dragging = false;
+      const wasSpin = dragMode === 'spin';
+      endDrag();
+      if (wasSpin) document.body.style.cursor = 'grab';
       if (moved < 5) { const node = pickNode(e); if (node) flyToNode(node); }
+    });
+    // Arrow keys: left and right spin the ring, up and down tip the view.
+    window.addEventListener('keydown', (e) => {
+      if (!window.cortanaGalaxyActive || !galaxy || e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = document.activeElement;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+      const nudge = { ArrowLeft: [-.9, 0], ArrowRight: [.9, 0], ArrowUp: [0, -.7], ArrowDown: [0, .7] }[e.key];
+      if (!nudge) return;
+      spinVel = Math.max(-SPIN_MAX, Math.min(SPIN_MAX, spinVel + nudge[0]));
+      orbitVel = { x: Math.max(-2, Math.min(2, orbitVel.x + nudge[1])), y: orbitVel.y };
+      lastInteraction = Date.now();
     });
     window.addEventListener('wheel', (e) => {
       if (!window.cortanaGalaxyActive || overUI(e)) return;
@@ -2498,16 +2461,19 @@ void main() {
       closeDrilldown();
     });
 
-    // Phones and tablets: one finger orbits, two fingers pinch to travel. A
-    // tap still arrives as a click, so selecting a star works as before.
+    // Phones and tablets: a finger on the ring spins it, a finger on open
+    // space turns the view, two fingers pinch to travel. A tap still arrives
+    // as a click, so selecting a star works as before.
     let touch = null;
     const span = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
     window.addEventListener('touchstart', (e) => {
       if (!window.cortanaGalaxyActive || !galaxy || overUI(e)) { touch = null; return; }
       if (e.touches.length === 1) {
         const t = e.touches[0];
-        touch = { mode: 'orbit', x: t.clientX, y: t.clientY, rx: galaxy.rotation.x, ry: galaxy.rotation.y, moved: false };
+        const grab = ringGrabAt(t.clientX, t.clientY);
+        touch = { mode: grab ? 'spin' : 'orbit', grab, x: t.clientX, y: t.clientY, moved: false };
       } else if (e.touches.length === 2) {
+        if (touch && touch.moved) { dragging = false; dragMode = null; spinGrab = null; motionSamples = []; }
         touch = { mode: 'pinch', d: span(e.touches[0], e.touches[1]), dist: zoomDist };
       }
     }, { passive: true });
@@ -2515,25 +2481,30 @@ void main() {
       if (!touch || !galaxy) return;
       if (e.touches.length === 2) {
         const d = span(e.touches[0], e.touches[1]);
-        if (touch.mode !== 'pinch') touch = { mode: 'pinch', d, dist: zoomDist };
+        if (touch.mode !== 'pinch') {
+          if (touch.moved) { dragging = false; dragMode = null; spinGrab = null; motionSamples = []; }
+          touch = { mode: 'pinch', d, dist: zoomDist };
+        }
         zoomDist = clampDist(touch.dist * touch.d / d);
         applyFraming();
         lastInteraction = Date.now();
         return;
       }
-      if (touch.mode !== 'orbit' || e.touches.length !== 1) return;
+      if (touch.mode === 'pinch' || e.touches.length !== 1) return;
       const t = e.touches[0];
-      const dx = t.clientX - touch.x, dy = t.clientY - touch.y;
-      if (!touch.moved && Math.hypot(dx, dy) < 6) return;
-      touch.moved = true;
-      dragging = true;
-      galaxy.rotation.y = touch.ry + dx * .005;
-      galaxy.rotation.x = Math.max(-.7, Math.min(.7, touch.rx + dy * .004));
+      if (!touch.moved) {
+        if (Math.hypot(t.clientX - touch.x, t.clientY - touch.y) < 6) return;
+        touch.moved = true;
+        spinGrab = touch.grab;
+        startDrag(touch.x, touch.y, touch.mode);
+      }
+      if (touch.mode === 'spin' && spinGrab) spinBy(t.clientX, t.clientY);
+      else orbitTo(t.clientX, t.clientY, .005, .004);
       lastInteraction = Date.now();
     }, { passive: true });
     const endTouch = (e) => {
       if (!touch || e.touches.length) return;
-      if (touch.moved) dragging = false;
+      if (touch.moved && dragMode) endDrag();
       touch = null;
     };
     window.addEventListener('touchend', endTouch, { passive: true });
@@ -2544,30 +2515,58 @@ void main() {
   let _sun = null;
   const bootAt = Date.now();
   let sourceCardEl = null;
+  const smooth01 = (x) => { const e = Math.max(0, Math.min(1, x)); return e * e * (3 - 2 * e); };
   window.cortanaGalaxyTick = () => {
     if (!galaxy) return;
-    // The surface bake waits for the WebGL renderer, and for the Galaxy to be
-    // wanted (or a couple of seconds of calm after boot), never mid-greeting.
-    if (!haloMaps && !bakeFailed && typeof renderer !== 'undefined' && renderer
-      && (window.cortanaGalaxyActive || Date.now() - bootAt > 2500)) bakeHaloMaps();
+    // Everything moves by the clock: dt is the real time since the last
+    // frame, held to a sane range so a stall or a background tab never
+    // throws the ring forward.
+    const tickAt = Date.now();
+    const dt = lastTickAt ? Math.max(1 / 240, Math.min(.05, (tickAt - lastTickAt) / 1000)) : 1 / 60;
+    lastTickAt = tickAt;
+    // The Halo's Gemini pictures load once the WebGL renderer exists and the
+    // Galaxy is wanted (or after a couple of seconds of calm after boot),
+    // never mid-greeting. If they are missing the ring keeps plain colours.
+    if (typeof renderer !== 'undefined' && renderer && !haloPictures
+      && (window.cortanaGalaxyActive || tickAt - bootAt > 2500)) loadHaloPictures();
     // A live change that had to wait for Chief to close an outline lands now.
     if (live.pendingGraph && !liveBusy()) applyLiveGraph(live.pendingGraph);
     if (!window.cortanaGalaxyActive) return;
     const spinner = haloWorld && haloWorld.userData.spinner;
-    // The ring turns with the vault on it; it holds still while Chief is
-    // zoomed in or dragging, so a framed star never drifts out of shot.
-    if (spinner && !focusAnchor && !dragging) spinner.rotation.y += .0006;
-    const idleFor = Date.now() - lastInteraction;
-    if (!dragging && idleFor > 3500) galaxy.rotation.y += .00034;
+    // The ring turns slowly on its own with the vault on it, and a fling
+    // coasts down like a heavy wheel. While Chief's hand is on it, the hand
+    // turns it (spinBy). It holds its own turn while he is zoomed into a
+    // star or dragging the view, so a framed star never drifts out of shot,
+    // and after a fling the slow turn eases back in instead of snapping.
+    if (spinner && dragMode !== 'spin') {
+      spinVel *= Math.exp(-dt / SPIN_COAST_S);
+      if (Math.abs(spinVel) < 1e-3) spinVel = 0;          // 3% of the idle turn: nobody can see it go
+      const idleTurn = !focusAnchor && !dragging ? SPIN_IDLE * smooth01((tickAt - spinIdleFrom) / 2200) : 0;
+      spinner.rotation.y += (idleTurn + spinVel) * dt;
+    }
+    const idleFor = tickAt - lastInteraction;
+    if (!dragging) {
+      // A fling of the view coasts down, never past the tilt limits; once
+      // idle at home, the view eases into a slow drift of its own.
+      const fade = Math.exp(-dt / ORBIT_COAST_S);
+      orbitVel.x = Math.abs(orbitVel.x * fade) < 1e-3 ? 0 : orbitVel.x * fade;
+      orbitVel.y = Math.abs(orbitVel.y * fade) < 1e-3 ? 0 : orbitVel.y * fade;
+      const tilt = galaxy.rotation.x + orbitVel.x * dt;
+      galaxy.rotation.x = clampTilt(tilt);
+      if (galaxy.rotation.x !== tilt) orbitVel.x = 0;
+      const drift = focusAnchor ? 0 : ORBIT_IDLE * smooth01((idleFor - 3500) / 2500);
+      galaxy.rotation.y += (orbitVel.y + drift) * dt;
+    }
     // Idle breathing only belongs to the home frame — once Thomas has zoomed
     // into something, the camera stays where he parked it.
     if (!dragging && idleFor > 9500 && !focusAnchor) {
-      const t = Date.now() * .0001;
+      const t = tickAt * .0001;
       targetCamera.set(HOME_LOOK.x + Math.sin(t) * .72, .25 + Math.sin(t * 1.7) * .24, zoomDist - .3 + Math.cos(t * .82) * .7);
       targetLook.set(HOME_LOOK.x + Math.sin(t * .7) * .2, Math.cos(t * .9) * .12, 0);
     }
-    camera.position.lerp(targetCamera, .045);
-    lookTarget.lerp(targetLook, .055);
+    // The same glide at any refresh rate (.045 and .055 per frame at 60 Hz).
+    camera.position.lerp(targetCamera, 1 - Math.exp(-dt * 2.76));
+    lookTarget.lerp(targetLook, 1 - Math.exp(-dt * 3.39));
     camera.lookAt(lookTarget);
 
     // Feed the shaders: the sun and the camera in the spinner's own frame

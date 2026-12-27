@@ -819,9 +819,17 @@ body.galaxy-view #chiefPanel {
 @media (max-height: 500px) and (max-width: 1099px) {
   #galaxyLegend { top: 134px; width: calc(100vw - 36px); }
   #legendChips {
-    max-height: max(90px, calc(100vh - 282px));
-    max-height: max(90px, calc(100dvh - 282px));
+    max-height: max(70px, calc(100vh - 282px));
+    max-height: max(70px, calc(100dvh - 282px));
   }
+}
+
+/* Upright phones show only the gear. auth-gate.js picks that label once, at
+   load, so a phone opened sideways and then turned upright kept the long one
+   and pushed the re-prompt button into Core/Galaxy. */
+@media (max-width: 520px) {
+  #authDeviceBtn { font-size: 0 !important; padding: 6px 9px !important; }
+  #authDeviceBtn::before { content: '⚙'; font-size: 11px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

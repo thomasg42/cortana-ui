@@ -1049,40 +1049,50 @@ void main() {
   const MORPH_S = 1.3;
   let morphStart = -100;
 
-  /* Every client gets its own cloud. The core files client work under the one
-     FGA-AIOS area; here each FGA-AIOS/clients/<client>/ folder becomes its own
-     area, named for the client, added after the existing areas so their colours
-     stay put. Only on the live core: the public snapshot redacts paths, so
-     client names never appear on the open site. Client files other than notes
-     stay in the FGA-AIOS haze (the core counts them per area, not per client). */
-  const CLIENT_NAMES = {
+  /* Every client, and every 3D-outreach prospect, gets its own cloud. The core
+     files that work under the one FGA-AIOS area; here each
+     FGA-AIOS/clients/<client>/ folder and each sales-desk
+     3d-site-outreach/prospects/<prospect>/ folder becomes its own area, named
+     for the business (prospects marked "· prospect"), added after the existing
+     areas so their colours stay put: clients first, then prospects. Only on the
+     live core: the public snapshot redacts paths, so business names never appear
+     on the open site. Files other than notes stay in the FGA-AIOS haze (the core
+     counts them per area, not per business). */
+  const BUSINESS_NAMES = {
     'birdies-fleet-service': "Birdie's Fleet Service",
     'justus-entertainment': 'JustUs Entertainment',
     'montana-mac-bbq': 'Montana Mac BBQ',
     'noodles-and-company': 'Noodles & Company',
+    'fmc-gunsmithing': 'FMC Gunsmithing',
   };
-  const CLIENT_PATH = /^FGA-AIOS\/clients\/([^/]+)\/./;
-  function clientName(slug) {
-    return CLIENT_NAMES[slug] || slug.split('-').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(' ');
+  const BUSINESS_FOLDERS = [
+    { re: /^FGA-AIOS\/clients\/([^/]+)\/./, suffix: '' },
+    { re: /^FGA-AIOS\/forever-gold-agency\/forever-gold-ai\/operations\/sales-desk\/3d-site-outreach\/prospects\/([^/]+)\/./, suffix: ' · prospect' },
+  ];
+  const SMALL_WORDS = new Set(['and', 'of', 'the', 'a']);
+  function businessName(slug) {
+    return BUSINESS_NAMES[slug] || slug.split('-').map((w, i) => (!w ? w : i && SMALL_WORDS.has(w) ? w : w[0].toUpperCase() + w.slice(1))).join(' ');
   }
   function splitClients(data) {
     if (!data || data.publicSnapshot || !Array.isArray(data.nodes)) return data;
     const counts = Object.assign({}, data.groupCounts || {});
-    const added = [];
+    const added = BUSINESS_FOLDERS.map(() => []);
     let moved = 0;
     const nodes = data.nodes.map((node) => {
-      const m = CLIENT_PATH.exec(String(node.path || ''));
-      if (!m || node.group !== 'FGA-AIOS') return node;
-      const group = clientName(m[1]);
-      if (!added.includes(group) && !(data.groups || []).includes(group)) added.push(group);
+      if (node.group !== 'FGA-AIOS') return node;
+      const path = String(node.path || '');
+      const k = BUSINESS_FOLDERS.findIndex((f) => f.re.test(path));
+      if (k < 0) return node;
+      const group = businessName(BUSINESS_FOLDERS[k].re.exec(path)[1]) + BUSINESS_FOLDERS[k].suffix;
+      if (!added.some((a) => a.includes(group)) && !(data.groups || []).includes(group)) added[k].push(group);
       counts[group] = (counts[group] || 0) + 1;
       moved++;
       return Object.assign({}, node, { group });
     });
     if (!moved) return data;
     if (counts['FGA-AIOS'] != null) counts['FGA-AIOS'] = Math.max(0, counts['FGA-AIOS'] - moved);
-    added.sort((a, b) => a.localeCompare(b));
-    const out = Object.assign({}, data, { nodes, groups: [...(data.groups || []), ...added] });
+    const extra = added.flatMap((a) => a.sort((x, y) => x.localeCompare(y)));
+    const out = Object.assign({}, data, { nodes, groups: [...(data.groups || []), ...extra] });
     if (data.groupCounts) out.groupCounts = counts;   // otherwise the legend counts the nodes itself
     return out;
   }

@@ -798,6 +798,17 @@ body.galaxy-view #chiefPanel {
   .chiefCopy strong { font-size: 9.5px; line-height: 1.35; }
 }
 
+/* A phone turned sideways: little height, so the colour key moves up beside the
+   toolbar and opens as a wide, short, scrolling strip that stops above the
+   chat bar. */
+@media (max-height: 500px) and (max-width: 1099px) {
+  #galaxyLegend { top: 134px; width: calc(100vw - 36px); }
+  #legendChips {
+    max-height: max(90px, calc(100vh - 282px));
+    max-height: max(90px, calc(100dvh - 282px));
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   #galaxyBackdrop,
   #galaxyBackdrop::after {

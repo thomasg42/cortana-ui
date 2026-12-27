@@ -1049,11 +1049,50 @@ void main() {
   const MORPH_S = 1.3;
   let morphStart = -100;
 
+  /* Every client gets its own cloud. The core files client work under the one
+     FGA-AIOS area; here each FGA-AIOS/clients/<client>/ folder becomes its own
+     area, named for the client, added after the existing areas so their colours
+     stay put. Only on the live core: the public snapshot redacts paths, so
+     client names never appear on the open site. Client files other than notes
+     stay in the FGA-AIOS haze (the core counts them per area, not per client). */
+  const CLIENT_NAMES = {
+    'birdies-fleet-service': "Birdie's Fleet Service",
+    'justus-entertainment': 'JustUs Entertainment',
+    'montana-mac-bbq': 'Montana Mac BBQ',
+    'noodles-and-company': 'Noodles & Company',
+  };
+  const CLIENT_PATH = /^FGA-AIOS\/clients\/([^/]+)\/./;
+  function clientName(slug) {
+    return CLIENT_NAMES[slug] || slug.split('-').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(' ');
+  }
+  function splitClients(data) {
+    if (!data || data.publicSnapshot || !Array.isArray(data.nodes)) return data;
+    const counts = Object.assign({}, data.groupCounts || {});
+    const added = [];
+    let moved = 0;
+    const nodes = data.nodes.map((node) => {
+      const m = CLIENT_PATH.exec(String(node.path || ''));
+      if (!m || node.group !== 'FGA-AIOS') return node;
+      const group = clientName(m[1]);
+      if (!added.includes(group) && !(data.groups || []).includes(group)) added.push(group);
+      counts[group] = (counts[group] || 0) + 1;
+      moved++;
+      return Object.assign({}, node, { group });
+    });
+    if (!moved) return data;
+    if (counts['FGA-AIOS'] != null) counts['FGA-AIOS'] = Math.max(0, counts['FGA-AIOS'] - moved);
+    added.sort((a, b) => a.localeCompare(b));
+    const out = Object.assign({}, data, { nodes, groups: [...(data.groups || []), ...added] });
+    if (data.groupCounts) out.groupCounts = counts;   // otherwise the legend counts the nodes itself
+    return out;
+  }
+
   /* Lay the vault onto the ring. On a live rebuild every star that already
      existed glides from its old spot to its new one, a new note drops in from
      the ring's interior, and anything just written flashes a ring of light. */
   function buildGalaxy(data, opts = {}) {
     ensureWorld();
+    data = splitClients(data);
     const spinner = haloWorld.userData.spinner;
     const prevData = graphData;
     const prevPos = new Map();
@@ -1867,7 +1906,7 @@ void main() {
   window.cortanaGalaxyInternals = {
     handleDrilldownClick, openFolder, resolveFolderZoom, loadFolderTree,
     // The Halo layout (tests/halo-ring.test.mjs).
-    buildGalaxy, ringArcs, flyToNode, goHome, pollLiveVault: () => pollLiveVault(),
+    buildGalaxy, ringArcs, splitClients, flyToNode, goHome, pollLiveVault: () => pollLiveVault(),
     ring: () => ({ galaxy, points, haloWorld, nodePositions, focusAnchor, targetCamera, targetLook, RING_R, RING_BAND, focusMarker, linkLines }),
     // The live push channel (tests/galaxy-live-sync.test.mjs).
     liveLoop: () => liveLoop(), liveState: () => live, hud: () => ({ toast: toast.text }),
